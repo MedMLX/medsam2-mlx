@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from importlib import import_module
-from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 from medmlx_core.typing import ArrayInput
 
-from medsam2_mlx._types import NumericArray
+from medsam2_mlx._types import HostArray, NumericArray
 
 if TYPE_CHECKING:
     from medsam2_mlx.config import Sam2Config
@@ -18,11 +16,11 @@ if TYPE_CHECKING:
 import numpy as np
 import pytest
 
-from medsam2_mlx._types import HostArray
 from tests.reference_cases import (
     REFERENCE_PLATFORM,
     SMALL,
     UPSTREAM_REVISION,
+    test_data_file,
 )
 from tests.reference_types import TorchRuntime
 from tests.runner_cases import reference_path
@@ -78,8 +76,7 @@ def reference() -> dict[str, HostArray]:
 @pytest.fixture(scope="session")
 def state_dict(reference: dict[str, HostArray]) -> dict[str, HostArray]:
     """Regenerate the pinned source graph's seeded parameters for parity tests."""
-    default = Path.home() / ".cache" / "medmlx" / "test-data" / "medsam2-source"
-    source = Path(os.environ.get("MEDSAM2_SOURCE_ROOT", str(default)))
+    source = test_data_file("MEDSAM2_SOURCE_ROOT", "medsam2-source")
     if not source.is_dir():
         pytest.skip("Provide the pinned upstream MedSAM2 checkout via MEDSAM2_SOURCE_ROOT")
     from tests.upstream_reference import import_upstream, seeded_state

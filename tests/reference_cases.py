@@ -12,7 +12,9 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from medsam2_mlx._types import FloatArray, HostArray
 
+import os
 from collections.abc import Callable, Iterator
+from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
 
 import numpy as np
@@ -20,6 +22,12 @@ import numpy as np
 UPSTREAM_REVISION = "332f30d420f1d1b08e2a79b3ae6a602458808383"
 REFERENCE_PLATFORM = "darwin-arm64"
 MODEL_SEED = 2207
+
+
+def test_data_file(env_var: str, filename: str) -> Path:
+    """Resolve an external test fixture path from ``env_var`` or ``~/.cache/medmlx/test-data``."""
+    default = Path.home() / ".cache" / "medmlx" / "test-data" / filename
+    return Path(os.environ.get(env_var, str(default)))
 
 
 # A reduced sam2.1_hiera_t512 graph: 64 px images, 4x4 top-level features, Hiera
@@ -71,17 +79,14 @@ VIDEO_WIDTH = 23
 
 def video_frames() -> FloatArray:
     """Prepare six consecutive HCC-TACE CT slices for the reduced graph."""
-    import os
-    from pathlib import Path
-
     import nibabel as nib_runtime
     from PIL import Image
 
     from medsam2_mlx._types import NiftiRuntime
 
-    default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
-    path = os.environ.get("MEDMLX_TEST_CT", str(default))
-    image = cast(NiftiRuntime, nib_runtime).load(path)
+    image = cast(NiftiRuntime, nib_runtime).load(
+        test_data_file("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz")
+    )
     volume = np.asarray(image.dataobj, dtype=np.float32)
     crop = volume[150:150 + VIDEO_WIDTH, 250:250 + VIDEO_HEIGHT, 40:40 + VIDEO_FRAMES]
     stack = np.transpose(crop, (2, 1, 0))

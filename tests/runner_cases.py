@@ -71,27 +71,24 @@ VOLUMES: dict[str, tuple[tuple[int, ...], str, tuple[float, float] | None, bool]
 
 def write_volume(directory: Path, name: str) -> Path:
     """Write a real CT or chest X-ray crop in the case's NIfTI representation."""
-    import os
-
     import nibabel as nib_runtime
     from PIL import Image
+
+    from tests.reference_cases import test_data_file
 
     nib = cast("NiftiRuntime", nib_runtime)
     shape, dtype, scaling, qform_only = VOLUMES[name]
     if name == "slice2d":
-        default = Path.home() / ".cache" / "medmlx" / "test-data" / "chest_xray.jpg"
-        source = os.environ.get("MEDMLX_TEST_XRAY", str(default))
-        with Image.open(source) as image:
-            data = np.asarray(image.convert("L"))[200:200 + shape[1], 200:200 + shape[0]].T
+        with Image.open(test_data_file("MEDMLX_TEST_XRAY", "chest_xray.jpg")) as image:
+            data = np.asarray(image.convert("L"))[200 : 200 + shape[1], 200 : 200 + shape[0]].T
         affine = np.eye(4)
     else:
-        default = Path.home() / ".cache" / "medmlx" / "test-data" / "hcc_063_ct.nii.gz"
-        source = os.environ.get("MEDMLX_TEST_CT", str(default))
-        image = nib.load(source)
+        image = nib.load(test_data_file("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
         start = (0, 0, 40) if name == "constant" else (150, 250, 40)
         data = np.asanyarray(image.dataobj)[
-            start[0]:start[0] + shape[0], start[1]:start[1] + shape[1],
-            start[2]:start[2] + shape[2],
+            start[0] : start[0] + shape[0],
+            start[1] : start[1] + shape[1],
+            start[2] : start[2] + shape[2],
         ]
         affine = np.asarray(image.affine, dtype=np.float64).copy()
         affine[:3, 3] += affine[:3, :3] @ np.asarray(start)
@@ -115,6 +112,7 @@ def write_volume(directory: Path, name: str) -> Path:
     path = directory / f"{name}.nii.gz"
     nib.save(image, path)
     return path
+
 
 def write_mask(
     directory: Path,
@@ -250,6 +248,8 @@ NETWORK_RUNS: dict[str, RunnerCase] = {
         "extra_objects": ({"obj_id": 9, "box": (2.0, 2.0, 10.0, 10.0)},),
     },
 }
+
+
 def prepare_inputs(directory: Path, run: RunnerCase) -> tuple[Path, Path | None]:
     """Write a run's volume and, for mask prompts, its seed mask."""
 

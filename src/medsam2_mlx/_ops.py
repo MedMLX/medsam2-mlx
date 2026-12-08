@@ -476,11 +476,11 @@ def _fill_holes_kernel() -> MetalKernel:
 
 
 def fill_small_holes_fp32(scores: array, max_area: int) -> array:
-    """Metal equivalent of ``video_predictor.fill_small_holes`` for FP32 (..., H, W).
+    """Fill 8-connected background components of at most ``max_area`` pixels on Metal.
 
     Background components (score <= 0, 8-connected) of at most ``max_area``
     pixels become ``0.1``; other values, NaN included, are copied unchanged.
-    The output is bit-identical to the SciPy host reference, and avoids a
+    The output matches the SciPy host reference bit for bit and avoids a
     device-to-host round trip inside each tracked frame.
 
     Raises:
@@ -550,66 +550,166 @@ def _bilinear_kernel() -> MetalKernel:
     )
 
 
-@lru_cache(maxsize=64)
-def _bilinear_matrix(source: int, target: int, antialias: bool) -> HostArray:
-    """Row-stochastic (target, source) weights of ``F.interpolate(mode="bilinear")``.
+_RESIZE_HEADER = """#pragma clang fp contract(off)
+inline float medsam2_cubic_wt(int offset, float t) {
+    constexpr float a = -0.75f;
+    if (offset == 0) return ((a + 2.0f) * t - (a + 3.0f)) * t * t + 1.0f;
+    if (offset == 1) {
+        float omt = 1.0f - t;
+        return ((a + 2.0f) * omt - (a + 3.0f)) * omt * omt + 1.0f;
+    }
+    float d = offset < 0 ? (t + 1.0f) : (2.0f - t);
+    return ((a * d - 5.0f * a) * d + 8.0f * a) * d - 4.0f * a;
+}
+inline void medsam2_aa_bounds(
+    uint out_idx, uint in_len, uint out_len,
+    thread int& low, thread int& high, thread float& scale, thread float& center
+) {
+    scale = float(in_len) / float(out_len);
+    center = (float(out_idx) + 0.5f) * scale;
+    low = metal::max(int(center - scale + 0.5f), 0);
+    high = metal::min(int(center + scale + 0.5f), int(in_len));
+}
+"""
 
-    ``align_corners=False``. With ``antialias`` and downsampling, the triangle filter
-    is widened by the scale factor, as in PyTorch's antialiased kernels.
+
+@lru_cache(maxsize=4)
+def _resize_1d_kernel(mode: str, axis: str) -> MetalKernel:
+    """Build a cached separable 1D gather Metal kernel for ``bicubic`` or ``bilinear_aa``."""
+    is_y = axis == "y"
+    coord = "oy" if is_y else "ox"
+    in_len = "H" if is_y else "W"
+    out_len = "OH" if is_y else "OW"
+    out_w = "W" if is_y else "OW"
+    out_h = "OH"
+    base_expr = (
+        "size_t base = size_t(p) * size_t(H) * size_t(W) + size_t(ox);"
+        if is_y
+        else "size_t base = (size_t(p) * size_t(OH) + size_t(oy)) * size_t(W);"
+    )
+    stride_expr = "size_t(W)" if is_y else "size_t(1)"
+    if mode == "bicubic":
+        body = f"""
+            float real = (float({in_len}) / float({out_len})) * (float({coord}) + 0.5f) - 0.5f;
+            int kbase = int(metal::floor(real));
+            float t = real - float(kbase);
+            float acc = 0.0f;
+            for (int off = -1; off <= 2; ++off) {{
+                int k = metal::clamp(kbase + off, 0, int({in_len}) - 1);
+                acc += medsam2_cubic_wt(off, t) * inp[base + size_t(k) * {stride_expr}];
+            }}
+        """
+    else:
+        body = f"""
+            float acc = 0.0f;
+            if (ANTIALIAS && {in_len} > {out_len}) {{
+                int low, high;
+                float scale, center;
+                medsam2_aa_bounds(
+                    {coord}, uint({in_len}), uint({out_len}), low, high, scale, center
+                );
+                float total = 0.0f;
+                for (int k = low; k < high; ++k) {{
+                    float d = metal::abs((float(k) - center + 0.5f) / scale);
+                    float wt = d < 1.0f ? (1.0f - d) : 0.0f;
+                    total += wt;
+                    acc += wt * inp[base + size_t(k) * {stride_expr}];
+                }}
+                acc = total != 0.0f ? acc / total : 0.0f;
+            }} else {{
+                float ratio = float({in_len}) / float({out_len});
+                float s = metal::max((float({coord}) + 0.5f) * ratio - 0.5f, 0.0f);
+                uint k0 = metal::min(uint(metal::floor(s)), uint({in_len} - 1));
+                uint k1 = metal::min(k0 + 1u, uint({in_len} - 1));
+                float d = s - float(k0);
+                acc = (1.0f - d) * inp[base + size_t(k0) * {stride_expr}]
+                    + d * inp[base + size_t(k1) * {stride_expr}];
+            }}
+        """
+    source = f"""
+        uint ox = thread_position_in_grid.x;
+        uint oy = thread_position_in_grid.y;
+        uint p = thread_position_in_grid.z;
+        if (ox >= uint({out_w}) || oy >= uint({out_h}) || p >= uint(PLANES)) return;
+        {base_expr}
+        {body}
+        out[(size_t(p) * size_t({out_h}) + size_t(oy)) * size_t({out_w}) + size_t(ox)] = acc;
     """
-    scale = np.float32(source / target)
-    weights = np.zeros((target, source), dtype=np.float32)
-    if antialias and scale > 1:
-        centers = (np.arange(target, dtype=np.float32) + np.float32(0.5)) * scale
-        support = scale
-        for index, center in enumerate(centers):
-            low = max(int(center - support + np.float32(0.5)), 0)
-            high = min(int(center + support + np.float32(0.5)), source)
-            taps = np.arange(low, high, dtype=np.float32)
-            distance = np.abs((taps - center + np.float32(0.5)) / scale)
-            tap_weights = np.where(distance < 1, 1 - distance, 0).astype(np.float32)
-            total = tap_weights.sum(dtype=np.float32)
-            if total != 0:
-                tap_weights = tap_weights / total
-            weights[index, low:high] = tap_weights
-        return weights
-    src = (np.arange(target, dtype=np.float32) + np.float32(0.5)) * scale - np.float32(0.5)
-    src = np.maximum(src, np.float32(0))
-    i0 = np.minimum(np.floor(src).astype(np.int64), source - 1)
-    i1 = np.minimum(i0 + 1, source - 1)
-    l1 = (src - i0.astype(np.float32)).astype(np.float32)
-    l0 = (np.float32(1) - l1).astype(np.float32)
-    rows = np.arange(target)
-    np.add.at(weights, (rows, i0), l0)
-    np.add.at(weights, (rows, i1), l1)
-    return weights
+    return mx.fast.metal_kernel(
+        name=f"medsam2_{mode}_{axis}_fp32",
+        input_names=["inp"],
+        output_names=["out"],
+        header=_RESIZE_HEADER,
+        compile_options={"math_mode": "safe"},
+        source=source,
+    )
+
+
+def _separable_resize(
+    x: array, size: tuple[int, int], *, mode: str, antialias: bool = True
+) -> array:
+    """Run separable 1D Metal gather passes along H then W, skipping unchanged axes."""
+    height, width = x.shape[-2:]
+    out_height, out_width = size
+    planes = math.prod(x.shape[:-2])
+    cur = x if x.dtype == mx.float32 else x.astype(mx.float32)
+    extra = [("ANTIALIAS", antialias)] if mode == "bilinear_aa" else []
+    if out_height != height:
+        tg_x = min(32, width)
+        tg_y = min(256 // tg_x, out_height)
+        cur = _resize_1d_kernel(mode, "y")(
+            inputs=[cur],
+            template=[("PLANES", planes), ("H", height), ("W", width), ("OH", out_height), *extra],
+            grid=(width, out_height, planes),
+            threadgroup=(tg_x, tg_y, 1),
+            output_shapes=[(*x.shape[:-2], out_height, width)],
+            output_dtypes=[mx.float32],
+        )[0]
+    if out_width != width:
+        tg_x = min(32, out_width)
+        tg_y = min(256 // tg_x, out_height)
+        cur = _resize_1d_kernel(mode, "x")(
+            inputs=[cur],
+            template=[
+                ("PLANES", planes),
+                ("OH", out_height),
+                ("W", width),
+                ("OW", out_width),
+                *extra,
+            ],
+            grid=(out_width, out_height, planes),
+            threadgroup=(tg_x, tg_y, 1),
+            output_shapes=[(*x.shape[:-2], out_height, out_width)],
+            output_dtypes=[mx.float32],
+        )[0]
+    return cur
 
 
 def interpolate_bilinear(x: array, size: tuple[int, int], *, antialias: bool = False) -> array:
     """``F.interpolate(x, size, mode="bilinear", align_corners=False)`` on NCHW.
 
     ``size`` is (height, width); any leading shape is preserved. Non-antialiased
-    FP32 values use four samples per output on Metal, avoiding dense products
-    with mostly zero interpolation weights. Other dtypes and antialiased resizing
-    retain the matrix path. An unchanged size returns ``x`` itself.
+    and upsampled FP32 inputs use a single-pass four-sample Metal kernel; antialiased
+    downsampling uses separable 1D Metal gather. An unchanged size returns ``x`` itself.
     """
     height, width = x.shape[-2:]
     if (height, width) == tuple(size):
         return x
     out_height, out_width = size
+    if out_height < 0 or out_width < 0:
+        raise ValueError(f"Interpolation target size must be non-negative, got {size}")
     shape = (*x.shape[:-2], out_height, out_width)
+    if x.size == 0 or out_height == 0 or out_width == 0:
+        return mx.zeros(shape, dtype=mx.float32)
     output_size = math.prod(shape)
-    # Metal's launch index and integer template products use 32-bit arithmetic.
-    # Preserve the matrix implementation for larger or empty helper inputs.
-    if (
-        x.dtype == mx.float32 and not antialias and x.size
-        and min(height, width, *size) > 0
-        and max(x.size, output_size) <= 2**31 - 1
-    ):
+    fp32 = x if x.dtype == mx.float32 else x.astype(mx.float32)
+    if (not antialias or (out_height >= height and out_width >= width)) and max(
+        fp32.size, output_size
+    ) <= 2**31 - 1:
         return _bilinear_kernel()(
-            inputs=[x],
+            inputs=[fp32],
             template=[
-                ("PLANES", math.prod(x.shape[:-2])),
+                ("PLANES", math.prod(fp32.shape[:-2])),
                 ("H", height), ("W", width), ("OH", out_height), ("OW", out_width),
             ],
             grid=(output_size, 1, 1),
@@ -617,42 +717,21 @@ def interpolate_bilinear(x: array, size: tuple[int, int], *, antialias: bool = F
             output_shapes=[shape],
             output_dtypes=[mx.float32],
         )[0]
-    rows = mx.array(_bilinear_matrix(height, size[0], antialias))
-    cols = mx.array(_bilinear_matrix(width, size[1], antialias))
-    return rows @ x @ cols.T
-
-
-@lru_cache(maxsize=8)
-def _bicubic_matrix(source: int, target: int) -> HostArray:
-    """(target, source) weights of ``F.interpolate(mode="bicubic", align_corners=False)``."""
-    a = -0.75
-    scale = source / target
-    weights = np.zeros((target, source), dtype=np.float64)
-    for index in range(target):
-        real = scale * (index + 0.5) - 0.5
-        base = math.floor(real)
-        t = real - base
-
-        def near(x: float) -> float:
-            """Evaluate the inner piece of the cubic interpolation kernel."""
-            return ((a + 2) * x - (a + 3)) * x * x + 1
-
-        def far(x: float) -> float:
-            """Evaluate the outer piece of the cubic interpolation kernel."""
-            return ((a * x - 5 * a) * x + 8 * a) * x - 4 * a
-
-        for offset, weight in zip(
-            (-1, 0, 1, 2), (far(t + 1), near(t), near(1 - t), far(2 - t)), strict=True
-        ):
-            weights[index, min(max(base + offset, 0), source - 1)] += weight
-    return weights.astype(np.float32)
+    return _separable_resize(fp32, size, mode="bilinear_aa", antialias=antialias)
 
 
 def interpolate_bicubic(x: array, size: tuple[int, int]) -> array:
     """``F.interpolate(x, size, mode="bicubic", align_corners=False)`` on NCHW."""
-    rows = mx.array(_bicubic_matrix(x.shape[-2], size[0]))
-    cols = mx.array(_bicubic_matrix(x.shape[-1], size[1]))
-    return rows @ x @ cols.T
+    height, width = x.shape[-2:]
+    if (height, width) == tuple(size):
+        return x if x.dtype == mx.float32 else x.astype(mx.float32)
+    out_height, out_width = size
+    if out_height < 0 or out_width < 0:
+        raise ValueError(f"Interpolation target size must be non-negative, got {size}")
+    shape = (*x.shape[:-2], out_height, out_width)
+    if x.size == 0 or out_height == 0 or out_width == 0:
+        return mx.zeros(shape, dtype=mx.float32)
+    return _separable_resize(x, size, mode="bicubic")
 
 
 def upsample_nearest2x(x: array) -> array:

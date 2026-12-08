@@ -50,16 +50,12 @@ class MemoryCall(Protocol):
 
 
 class Decoder(Protocol):
-    """The upstream decoder options configured by the video builder."""
-
     dynamic_multimask_via_stability: bool
     dynamic_multimask_stability_delta: float
     dynamic_multimask_stability_thresh: float
 
 
 class Predictor(ScenarioPredictor[SourceState, Tensor], Protocol):
-    """Upstream predictor methods used to record the reduced graph."""
-
     sam_mask_decoder: Decoder
     fill_hole_area: int
     binarize_mask_from_pts_for_mem_enc: bool
@@ -158,14 +154,14 @@ def record(source: Path, output: Path) -> None:
         coordinates, labels, masks = (
             tensor("heads/point_coords"), tensor("heads/point_labels"), tensor("heads/mask_inputs")
         )
-        methods = {"heads": "_forward_sam_heads", "direct": "_use_mask_as_output",
-                   "memory": "_encode_new_memory"}
-        heads = cast(HeadCall, getattr(model, methods["heads"]))
+        methods = ("_forward_sam_heads", "_use_mask_as_output", "_encode_new_memory")
+        heads = cast(HeadCall, getattr(model, methods[0]))
         outputs = {
             "points_multi": heads(
-                pix, point_inputs={"point_coords": coordinates[:, :1],
-                                   "point_labels": labels[:, :1]},
-                high_res_features=high, multimask_output=True,
+                pix,
+                point_inputs={"point_coords": coordinates[:, :1], "point_labels": labels[:, :1]},
+                high_res_features=high,
+                multimask_output=True,
             ),
             "points_single": heads(
                 pix, point_inputs={"point_coords": coordinates, "point_labels": labels},
@@ -177,13 +173,12 @@ def record(source: Path, output: Path) -> None:
             for key, index in (("low_res_multimasks", 0), ("ious", 2), ("low_res_masks", 3),
                                ("obj_ptr", 5), ("object_score_logits", 6)):
                 result[f"heads/{case}/{key}"] = values[index].numpy()
-        direct_call = cast(DirectCall, getattr(model, methods["direct"]))
-        direct = direct_call(pix, high, (masks > 0).float())
+        direct = cast(DirectCall, getattr(model, methods[1]))(pix, high, (masks > 0).float())
         result["heads/mask_as_output/low_res_masks"] = direct[0].numpy()
         result["heads/mask_as_output/obj_ptr"] = direct[5].numpy()
         model.binarize_mask_from_pts_for_mem_enc = True
         for flag in (False, True):
-            features, position = cast(MemoryCall, getattr(model, methods["memory"]))(
+            features, position = cast(MemoryCall, getattr(model, methods[2]))(
                 [pix.flatten(2).permute(2, 0, 1)], [(4, 4)],
                 tensor("memenc/pred_masks_high_res"), tensor("memenc/object_score_logits"), flag,
             )

@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from mlx.core import array
 
 from medsam2_mlx._ops import interpolate_bilinear
+from medsam2_mlx._runtime import as_mx
 from medsam2_mlx._runtime import mx as _mx
 from medsam2_mlx.config import SAM2_1_HIERA_T512, Sam2Config
 from medsam2_mlx.sam2_base import MedSAM2Model, flatten_hw
@@ -47,7 +48,7 @@ def resize_mask(mask: ArrayInput, size: tuple[int, int], *, antialias: bool = Fa
     downsampling, as ``antialias=True`` does in PyTorch.
     """
     return interpolate_bilinear(
-        _mx_array(mask), cast(tuple[int, int], tuple(size)), antialias=antialias
+        as_mx(mask), cast(tuple[int, int], tuple(size)), antialias=antialias
     )
 
 
@@ -69,8 +70,8 @@ def condition_memory(
     ``reverse`` selects tracking toward lower frame indices. Returns the memory-conditioned
     features, (B, C, H, W).
     """
-    features = _mx_array(encoded["vision_features"])
-    position = _mx_array(encoded["vision_pos_enc"][-1])
+    features = as_mx(encoded["vision_features"])
+    position = as_mx(encoded["vision_pos_enc"][-1])
     return model.prepare_memory_conditioned_features(
         frame_idx,
         False,
@@ -99,14 +100,9 @@ def encode_memory(
     are cast to BF16 and the position encoding is returned unchanged.
     """
     high = interpolate_bilinear(
-        _mx_array(low).astype(_mx.float32), (model.image_size, model.image_size)
+        as_mx(low).astype(_mx.float32), (model.image_size, model.image_size)
     )
     features, position = model.encode_mask_memory(
-        _mx_array(encoded["vision_features"]), high, _mx_array(scores), binarize=binarize
+        as_mx(encoded["vision_features"]), high, as_mx(scores), binarize=binarize
     )
     return {"maskmem_features": features.astype(_mx.bfloat16), "maskmem_pos_enc": position}
-
-
-def _mx_array(value: ArrayInput) -> array:
-    """Reuse an MLX array or convert the input values to one."""
-    return value if isinstance(value, cast("type[array]", _mx.array)) else _mx.array(value)

@@ -10,12 +10,13 @@ from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from mlx import nn as nn
+    from mlx.core import array
 
     mx: MlxRuntime
 
 from medmlx_core.errors import MissingDependencyError
 from medmlx_core.runtime import import_mlx as _import_mlx
-from medmlx_core.typing import MlxRuntime
+from medmlx_core.typing import ArrayInput, MlxRuntime
 
 _METAL_HINT = "Run medsam2-mlx on macOS arm64 with MLX installed and Metal available."
 
@@ -57,6 +58,12 @@ def _admit_mlx() -> MlxRuntime:
             hint=_METAL_HINT,
         )
     return mx
+
+
+def as_mx(value: ArrayInput) -> array:
+    """Return ``value`` unchanged when it is already an MLX array."""
+    mx = import_mlx()
+    return value if isinstance(value, cast("type[array]", mx.array)) else mx.array(value)
 
 
 def __getattr__(name: str) -> MlxRuntime | ModuleType:

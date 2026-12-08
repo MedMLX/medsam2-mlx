@@ -105,6 +105,22 @@ class MemoryEncoder(nn.Module):
         self.fuser = Fuser(in_dim, config)
         self.out_proj = Conv2d(in_dim, out_dim, kernel_size=1)
         self.out_dim = out_dim
+        self._compiled = mx.compile(self._forward, inputs=self.state)
+
+    def _forward(
+        self, pix_feat: array, masks: array, skip_mask_sigmoid: bool = False
+    ) -> MemoryEncoding:
+        """Execute compiled spatial-memory encoding."""
+        if not skip_mask_sigmoid:
+            masks = mx.sigmoid(masks)
+        masks = self.mask_downsampler(masks)
+        x = self.pix_feat_proj(pix_feat) + masks
+        x = self.out_proj(self.fuser(x))
+        b, _, h, w = x.shape
+        return {
+            "vision_features": x,
+            "vision_pos_enc": [sine_position_encoding(self.out_dim, b, h, w)],
+        }
 
     def __call__(
         self, pix_feat: array, masks: array, skip_mask_sigmoid: bool = False
@@ -117,13 +133,4 @@ class MemoryEncoder(nn.Module):
         (B, 1, 512, 512). Returns ``vision_features`` (B, out_dim, 32, 32) for that
         graph and a one-element ``vision_pos_enc`` list with matching sine encoding.
         """
-        if not skip_mask_sigmoid:
-            masks = mx.sigmoid(masks)
-        masks = self.mask_downsampler(masks)
-        x = self.pix_feat_proj(pix_feat) + masks
-        x = self.out_proj(self.fuser(x))
-        b, _, h, w = x.shape
-        return {
-            "vision_features": x,
-            "vision_pos_enc": [sine_position_encoding(self.out_dim, b, h, w)],
-        }
+        return self._compiled(pix_feat, masks, skip_mask_sigmoid)

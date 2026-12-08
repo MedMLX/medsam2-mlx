@@ -84,6 +84,36 @@ class MaskDecoder(nn.Module):
         self.dynamic_multimask_via_stability = dynamic_multimask_via_stability
         self.dynamic_multimask_stability_delta = dynamic_multimask_stability_delta
         self.dynamic_multimask_stability_thresh = dynamic_multimask_stability_thresh
+        self._compiled = mx.compile(self._forward, inputs=self.state)
+
+    def _forward(
+        self,
+        image_embeddings: array,
+        image_pe: array,
+        sparse_prompt_embeddings: array,
+        dense_prompt_embeddings: array,
+        multimask_output: bool,
+        high_res_features: list[array],
+    ) -> tuple[array, array, array, array]:
+        """Execute compiled mask decoding and token selection."""
+        masks, iou_pred, mask_tokens_out, object_score_logits = self.predict_masks(
+            image_embeddings,
+            image_pe,
+            sparse_prompt_embeddings,
+            dense_prompt_embeddings,
+            high_res_features,
+        )
+        if multimask_output:
+            masks, iou_pred = masks[:, 1:], iou_pred[:, 1:]
+        elif self.dynamic_multimask_via_stability:
+            masks, iou_pred = self._dynamic_multimask_via_stability(masks, iou_pred)
+        else:
+            masks, iou_pred = masks[:, 0:1], iou_pred[:, 0:1]
+        if multimask_output and self.use_multimask_token_for_obj_ptr:
+            sam_tokens_out = mask_tokens_out[:, 1:]
+        else:
+            sam_tokens_out = mask_tokens_out[:, 0:1]
+        return masks, iou_pred, sam_tokens_out, object_score_logits
 
     def __call__(
         self,
@@ -113,24 +143,14 @@ class MaskDecoder(nn.Module):
             multimask token count follows ``num_multimask_outputs`` (default 3);
             pointer tokens remain singular if ``use_multimask_token_for_obj_ptr`` is false.
         """
-        masks, iou_pred, mask_tokens_out, object_score_logits = self.predict_masks(
+        return self._compiled(
             image_embeddings,
             image_pe,
             sparse_prompt_embeddings,
             dense_prompt_embeddings,
+            multimask_output,
             high_res_features,
         )
-        if multimask_output:
-            masks, iou_pred = masks[:, 1:], iou_pred[:, 1:]
-        elif self.dynamic_multimask_via_stability:
-            masks, iou_pred = self._dynamic_multimask_via_stability(masks, iou_pred)
-        else:
-            masks, iou_pred = masks[:, 0:1], iou_pred[:, 0:1]
-        if multimask_output and self.use_multimask_token_for_obj_ptr:
-            sam_tokens_out = mask_tokens_out[:, 1:]
-        else:
-            sam_tokens_out = mask_tokens_out[:, 0:1]
-        return masks, iou_pred, sam_tokens_out, object_score_logits
 
     def predict_masks(
         self,

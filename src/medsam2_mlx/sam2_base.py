@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 from typing import cast
 
 from medsam2_mlx._ops import MLP, Conv2d, get_1d_sine_pe, interpolate_bilinear
-from medsam2_mlx._runtime import mx, nn
+from medsam2_mlx._runtime import as_mx, mx, nn
 from medsam2_mlx._storage import native_memory
 from medsam2_mlx._types import (
     FrameOutput,
@@ -322,13 +322,19 @@ class MedSAM2Model(nn.Module):
             t_rel = self.num_maskmem - t_pos
             prev = frame_idx + t_rel if track_in_reverse else frame_idx - t_rel
             t_pos_and_prevs.append((t_pos, output_dict["non_cond_frame_outputs"].get(prev)))
+        last_pos_ref: Tensor | None = None
+        last_pos_flat: array | None = None
         for t_pos, prev_out in t_pos_and_prevs:
             if prev_out is None:
                 continue
             features = native_memory(cast(MemoryTensor, prev_out["maskmem_features"]))
             memories.append(flatten_hw(features).astype(mx.float32))
-            position = flatten_hw(mx.array(cast(Tensor, prev_out["maskmem_pos_enc"])))
-            positions.append(position + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1])
+            raw_pos = cast(Tensor, prev_out["maskmem_pos_enc"])
+            if raw_pos is not last_pos_ref:
+                last_pos_ref = raw_pos
+                last_pos_flat = flatten_hw(as_mx(raw_pos))
+            assert last_pos_flat is not None
+            positions.append(last_pos_flat + self.maskmem_tpos_enc[self.num_maskmem - t_pos - 1])
         max_obj_ptrs = min(num_frames, self.max_obj_ptrs_in_encoder)
         sign = -1 if track_in_reverse else 1
         pointers: list[tuple[int, array]] = [
@@ -346,7 +352,7 @@ class MedSAM2Model(nn.Module):
         num_obj_ptr_tokens = 0
         if pointers:
             distances, vectors = zip(*pointers, strict=True)
-            obj_ptrs = mx.stack([mx.array(v) for v in vectors], axis=0)
+            obj_ptrs = mx.stack([as_mx(v) for v in vectors], axis=0)
             obj_pos = self._obj_ptr_pos(list(distances), batch, max_obj_ptrs - 1)
             split = self.hidden_dim // self.mem_dim
             if split > 1:

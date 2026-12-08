@@ -14,8 +14,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from medsam2_mlx._types import FloatArray, HostArray
-
 if TYPE_CHECKING:
     from mlx.core import array
 
@@ -24,20 +22,19 @@ if TYPE_CHECKING:
 import warnings
 from collections import OrderedDict
 from collections.abc import Iterator, Sequence
-from importlib import import_module
 from typing import Literal, cast, overload
 
 import numpy as np
 from medmlx_core.typing import ArrayInput
 
 from medsam2_mlx._ops import fill_small_holes_fp32, interpolate_bilinear
-from medsam2_mlx._runtime import mx
+from medsam2_mlx._runtime import as_mx, mx
 from medsam2_mlx._storage import native_memory
 from medsam2_mlx._types import (
-    ConnectedComponents,
     ConsolidatedOutput,
     FrameOutput,
     FrameStorage,
+    HostArray,
     ImageFeatures,
     MemoryTensor,
     OutputBanks,
@@ -49,34 +46,25 @@ from medsam2_mlx._types import (
 from medsam2_mlx.sam2_base import NO_OBJ_SCORE, MedSAM2Model
 
 
-def fill_small_holes(scores: FloatArray, max_area: int = 8) -> FloatArray:
-    """Fill 8-connected background components of at most ``max_area`` pixels with 0.1.
-
-    Host equivalent of upstream ``fill_holes_in_mask_scores`` (whose connected
-    components kernel is unavailable on macOS) for (..., H, W) score arrays. Background
-    is score <= 0; filled pixels become a small positive logit, i.e. foreground.
-    Small components touching the image boundary are filled too.
-    Returns a copy. The predictor applies the equivalent Metal kernel to its
-    128 x 128 low-resolution logits.
-    """
-    ndimage = cast(ConnectedComponents, import_module("scipy.ndimage"))
-    result = scores.copy()
-    for index in np.ndindex(scores.shape[:-2]):
-        labels = ndimage.label(scores[index] <= 0, structure=np.ones((3, 3), dtype=np.uint8))[0]
-        areas = np.bincount(labels.ravel())
-        small = (labels > 0) & (areas[labels] <= max_area)
-        result[index][small] = np.float32(0.1)
-    return result
-
-
 def concat_points(old: PointInputs | None, points: array, labels: array) -> PointInputs:
     """Append new prompt points (B, N, 2) and labels (B, N) after the earlier ones, if any."""
     if old is None:
         return {"point_coords": points, "point_labels": labels}
     return {
-        "point_coords": mx.concatenate([mx.array(old["point_coords"]), points], axis=1),
-        "point_labels": mx.concatenate([mx.array(old["point_labels"]), labels], axis=1),
+        "point_coords": mx.concatenate([as_mx(old["point_coords"]), points], axis=1),
+        "point_labels": mx.concatenate([as_mx(old["point_labels"]), labels], axis=1),
     }
+
+
+def _empty_banks() -> OutputBanks:
+    """Allocate empty conditioning and tracked output banks."""
+    return {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}}
+
+
+def _clear_banks(banks: OutputBanks) -> None:
+    """Clear both conditioning and tracked output banks in place."""
+    banks["cond_frame_outputs"].clear()
+    banks["non_cond_frame_outputs"].clear()
 
 
 class SAM2VideoPredictor:
@@ -151,7 +139,7 @@ class SAM2VideoPredictor:
             "obj_id_to_idx": OrderedDict(),
             "obj_idx_to_id": OrderedDict(),
             "obj_ids": [],
-            "output_dict": {"cond_frame_outputs": {}, "non_cond_frame_outputs": {}},
+            "output_dict": _empty_banks(),
             "output_dict_per_obj": {},
             "temp_output_dict_per_obj": {},
             "consolidated_frame_inds": {
@@ -182,14 +170,8 @@ class SAM2VideoPredictor:
         inference_state["obj_ids"] = list(inference_state["obj_id_to_idx"])
         inference_state["point_inputs_per_obj"][obj_idx] = {}
         inference_state["mask_inputs_per_obj"][obj_idx] = {}
-        inference_state["output_dict_per_obj"][obj_idx] = {
-            "cond_frame_outputs": {},
-            "non_cond_frame_outputs": {},
-        }
-        inference_state["temp_output_dict_per_obj"][obj_idx] = {
-            "cond_frame_outputs": {},
-            "non_cond_frame_outputs": {},
-        }
+        inference_state["output_dict_per_obj"][obj_idx] = _empty_banks()
+        inference_state["temp_output_dict_per_obj"][obj_idx] = _empty_banks()
         return obj_idx
 
     def _get_obj_num(self, inference_state: SessionState) -> int:
@@ -290,51 +272,10 @@ class SAM2VideoPredictor:
         point_inputs = concat_points(old, points_mx, labels_mx)
         point_inputs_per_frame[frame_idx] = point_inputs
         mask_inputs_per_frame.pop(frame_idx, None)
-        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
-        reverse = (
-            False
-            if is_init_cond_frame
-            else inference_state["frames_already_tracked"][frame_idx]["reverse"]
+        return self._commit_prompt_frame(
+            inference_state, frame_idx, obj_idx, point_inputs=point_inputs, mask_inputs=None,
+            use_prev_logits=True,
         )
-        obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
-        obj_temp_output_dict = inference_state["temp_output_dict_per_obj"][obj_idx]
-        is_cond = is_init_cond_frame
-        storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
-        prev_sam_mask_logits = None
-        prev_out = obj_temp_output_dict[storage_key].get(frame_idx)
-        if prev_out is None:
-            prev_out = obj_output_dict["cond_frame_outputs"].get(frame_idx)
-            if prev_out is None:
-                prev_out = obj_output_dict["non_cond_frame_outputs"].get(frame_idx)
-        if prev_out is not None and cast(Tensor | None, prev_out["pred_masks"]) is not None:
-            # Refining a frame feeds its previous logits back as a mask prompt, clipped
-            # to [-32, 32] as upstream does.
-            prev_sam_mask_logits = mx.clip(mx.array(prev_out["pred_masks"]), -32.0, 32.0)
-        current_out, pred_masks = self._run_single_frame_inference(
-            inference_state,
-            obj_output_dict,
-            frame_idx,
-            batch_size=1,
-            is_init_cond_frame=is_init_cond_frame,
-            point_inputs=point_inputs,
-            mask_inputs=None,
-            reverse=reverse,
-            run_mem_encoder=False,
-            prev_sam_mask_logits=prev_sam_mask_logits,
-        )
-        self._finish_frame(inference_state, (current_out, pred_masks), (), None)
-        obj_temp_output_dict[storage_key][frame_idx] = current_out
-        consolidated = self._consolidate_temp_output_across_obj(
-            inference_state,
-            frame_idx,
-            is_cond=is_cond,
-            run_mem_encoder=False,
-            consolidate_at_video_res=True,
-        )
-        video_res_masks = self._get_orig_video_res_output(
-            inference_state, consolidated["pred_masks_video_res"]
-        )
-        return frame_idx, inference_state["obj_ids"], video_res_masks
 
     def add_new_mask(
         self,
@@ -356,8 +297,6 @@ class SAM2VideoPredictor:
             ValueError: ``mask`` is not two dimensional.
         """
         obj_idx = self._obj_id_to_idx(inference_state, obj_id)
-        point_inputs_per_frame = inference_state["point_inputs_per_obj"][obj_idx]
-        mask_inputs_per_frame = inference_state["mask_inputs_per_obj"][obj_idx]
         mask_np = np.asarray(mask).astype(bool)
         if mask_np.ndim != 2:
             raise ValueError("MedSAM2 mask prompt must be two dimensional")
@@ -367,31 +306,66 @@ class SAM2VideoPredictor:
                 mask_inputs, (self.image_size, self.image_size), antialias=True
             )
             mask_inputs = (mask_inputs >= 0.5).astype(mx.float32)
-        mask_inputs_per_frame[frame_idx] = mask_inputs
-        point_inputs_per_frame.pop(frame_idx, None)
-        is_init_cond_frame = frame_idx not in inference_state["frames_already_tracked"]
-        reverse = (
-            False
-            if is_init_cond_frame
-            else inference_state["frames_already_tracked"][frame_idx]["reverse"]
+        inference_state["mask_inputs_per_obj"][obj_idx][frame_idx] = mask_inputs
+        inference_state["point_inputs_per_obj"][obj_idx].pop(frame_idx, None)
+        return self._commit_prompt_frame(
+            inference_state, frame_idx, obj_idx, point_inputs=None, mask_inputs=mask_inputs,
+            use_prev_logits=False,
         )
+
+    def _commit_prompt_frame(
+        self,
+        inference_state: SessionState,
+        frame_idx: int,
+        obj_idx: int,
+        *,
+        point_inputs: PointInputs | None,
+        mask_inputs: array | None,
+        use_prev_logits: bool,
+    ) -> tuple[int, list[int], Tensor]:
+        """Evaluate one prompted frame, record its temp output, and return video-res masks."""
+        tracked = inference_state["frames_already_tracked"]
+        is_cond = frame_idx not in tracked
+        reverse = False if is_cond else tracked[frame_idx]["reverse"]
         obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
-        obj_temp_output_dict = inference_state["temp_output_dict_per_obj"][obj_idx]
-        is_cond = is_init_cond_frame
-        storage_key = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
+        obj_temp = inference_state["temp_output_dict_per_obj"][obj_idx]
+        storage_key: FrameStorage = "cond_frame_outputs" if is_cond else "non_cond_frame_outputs"
+        prev_sam_mask_logits = None
+        if use_prev_logits:
+            prev_out = (
+                obj_temp[storage_key].get(frame_idx)
+                or obj_output_dict["cond_frame_outputs"].get(frame_idx)
+                or obj_output_dict["non_cond_frame_outputs"].get(frame_idx)
+            )
+            if prev_out is not None and cast(Tensor | None, prev_out["pred_masks"]) is not None:
+                # Refining a frame feeds its previous logits back as a mask prompt, clipped
+                # to [-32, 32] as upstream does.
+                prev_sam_mask_logits = mx.clip(as_mx(prev_out["pred_masks"]), -32.0, 32.0)
         current_out, pred_masks = self._run_single_frame_inference(
             inference_state,
             obj_output_dict,
             frame_idx,
             batch_size=1,
-            is_init_cond_frame=is_init_cond_frame,
-            point_inputs=None,
+            is_init_cond_frame=is_cond,
+            point_inputs=point_inputs,
             mask_inputs=mask_inputs,
             reverse=reverse,
             run_mem_encoder=False,
+            prev_sam_mask_logits=prev_sam_mask_logits,
         )
         self._finish_frame(inference_state, (current_out, pred_masks), (), None)
-        obj_temp_output_dict[storage_key][frame_idx] = current_out
+        obj_temp[storage_key][frame_idx] = current_out
+        return frame_idx, inference_state["obj_ids"], self._render_temp_frame(
+            inference_state, frame_idx, is_cond=is_cond
+        )
+
+    def _render_temp_frame(
+        self, inference_state: SessionState, frame_idx: int, *, is_cond: bool | None = None
+    ) -> array:
+        """Consolidate all objects on ``frame_idx`` and resize to original slice dimensions."""
+        if is_cond is None:
+            temp = inference_state["temp_output_dict_per_obj"]
+            is_cond = any(frame_idx in d["cond_frame_outputs"] for d in temp.values())
         consolidated = self._consolidate_temp_output_across_obj(
             inference_state,
             frame_idx,
@@ -399,17 +373,16 @@ class SAM2VideoPredictor:
             run_mem_encoder=False,
             consolidate_at_video_res=True,
         )
-        video_res_masks = self._get_orig_video_res_output(
+        return self._get_orig_video_res_output(
             inference_state, consolidated["pred_masks_video_res"]
         )
-        return frame_idx, inference_state["obj_ids"], video_res_masks
 
     def _get_orig_video_res_output(
         self, inference_state: SessionState, any_res_masks: Tensor
     ) -> array:
         """Resize mask logits to the original video frame dimensions."""
         size = (inference_state["video_height"], inference_state["video_width"])
-        return interpolate_bilinear(mx.array(any_res_masks), size)
+        return interpolate_bilinear(as_mx(any_res_masks), size)
 
     @overload
     def _consolidate_temp_output_across_obj(
@@ -486,9 +459,9 @@ class SAM2VideoPredictor:
                     pointers.append(mx.full((1, hidden), NO_OBJ_SCORE, dtype=mx.float32))
                 scores.append(mx.full((1, 1), 10.0, dtype=mx.float32))
                 continue
-            masks.append(interpolate_bilinear(mx.array(out["pred_masks"]), size))
-            pointers.append(mx.array(out["obj_ptr"]))
-            scores.append(mx.array(out["object_score_logits"]))
+            masks.append(interpolate_bilinear(as_mx(out["pred_masks"]), size))
+            pointers.append(as_mx(out["obj_ptr"]))
+            scores.append(as_mx(out["object_score_logits"]))
         consolidated = cast(
             ConsolidatedOutput,
             {
@@ -501,7 +474,7 @@ class SAM2VideoPredictor:
         )
         if run_mem_encoder:
             high_res_masks = interpolate_bilinear(
-                mx.array(cast(FrameOutput, consolidated)["pred_masks"]),
+                as_mx(cast(FrameOutput, consolidated)["pred_masks"]),
                 (self.image_size, self.image_size),
             )
             features, position = self._run_memory_encoder(
@@ -733,9 +706,7 @@ class SAM2VideoPredictor:
         frame_idx: int,
         obj_id: int,
         need_output: Literal[True] = True,
-    ) -> tuple[int, list[int], Tensor]:
-        """Clear an object frame prompt and optionally return the updated output."""
-        ...
+    ) -> tuple[int, list[int], Tensor]: ...
 
     @overload
     def clear_all_prompts_in_frame(
@@ -744,16 +715,12 @@ class SAM2VideoPredictor:
         frame_idx: int,
         obj_id: int,
         need_output: Literal[False],
-    ) -> None:
-        """Clear an object frame prompt and optionally return the updated output."""
-        ...
+    ) -> None: ...
 
     @overload
     def clear_all_prompts_in_frame(
         self, inference_state: SessionState, frame_idx: int, obj_id: int, need_output: bool
-    ) -> tuple[int, list[int], Tensor] | None:
-        """Clear an object frame prompt and optionally return the updated output."""
-        ...
+    ) -> tuple[int, list[int], Tensor] | None: ...
 
     def clear_all_prompts_in_frame(
         self,
@@ -801,32 +768,19 @@ class SAM2VideoPredictor:
                 self._reset_tracking_results(inference_state)
         if not need_output:
             return None
-        is_cond = any(
-            frame_idx in obj_temp_output_dict["cond_frame_outputs"]
-            for obj_temp_output_dict in temp_output_dict_per_obj.values()
+        return frame_idx, inference_state["obj_ids"], self._render_temp_frame(
+            inference_state, frame_idx
         )
-        consolidated = self._consolidate_temp_output_across_obj(
-            inference_state,
-            frame_idx,
-            is_cond=is_cond,
-            run_mem_encoder=False,
-            consolidate_at_video_res=True,
-        )
-        video_res_masks = self._get_orig_video_res_output(
-            inference_state, consolidated["pred_masks_video_res"]
-        )
-        return frame_idx, inference_state["obj_ids"], video_res_masks
 
     def reset_state(self, inference_state: SessionState) -> None:
         """Forget all objects, prompts and tracked outputs; the loaded frames are kept."""
         self._reset_tracking_results(inference_state)
-        inference_state["obj_id_to_idx"].clear()
-        inference_state["obj_idx_to_id"].clear()
-        inference_state["obj_ids"].clear()
-        inference_state["point_inputs_per_obj"].clear()
-        inference_state["mask_inputs_per_obj"].clear()
-        inference_state["output_dict_per_obj"].clear()
-        inference_state["temp_output_dict_per_obj"].clear()
+        for key in (
+            "obj_id_to_idx", "obj_idx_to_id", "obj_ids",
+            "point_inputs_per_obj", "mask_inputs_per_obj",
+            "output_dict_per_obj", "temp_output_dict_per_obj",
+        ):
+            inference_state[key].clear()
 
     def _reset_tracking_results(self, inference_state: SessionState) -> None:
         """Clear prompts and tracked outputs while retaining registered objects."""
@@ -836,13 +790,10 @@ class SAM2VideoPredictor:
         for value in inference_state["mask_inputs_per_obj"].values():
             value.clear()
         for value in inference_state["output_dict_per_obj"].values():
-            value["cond_frame_outputs"].clear()
-            value["non_cond_frame_outputs"].clear()
+            _clear_banks(value)
         for value in inference_state["temp_output_dict_per_obj"].values():
-            value["cond_frame_outputs"].clear()
-            value["non_cond_frame_outputs"].clear()
-        inference_state["output_dict"]["cond_frame_outputs"].clear()
-        inference_state["output_dict"]["non_cond_frame_outputs"].clear()
+            _clear_banks(value)
+        _clear_banks(inference_state["output_dict"])
         inference_state["consolidated_frame_inds"]["cond_frame_outputs"].clear()
         inference_state["consolidated_frame_inds"]["non_cond_frame_outputs"].clear()
         inference_state["tracking_has_started"] = False
@@ -894,7 +845,7 @@ class SAM2VideoPredictor:
         }
 
     def _fill_holes(self, pred_masks: array) -> array:
-        """Fill configured small holes in mask logits on Metal (see ``fill_small_holes``)."""
+        """Fill configured small holes in mask logits on Metal."""
         return fill_small_holes_fp32(pred_masks, self.fill_hole_area)
 
     def _run_single_frame_inference(
@@ -979,7 +930,7 @@ class SAM2VideoPredictor:
         constants = inference_state["constants"]
         if "maskmem_pos_enc" not in constants:
             constants["maskmem_pos_enc"] = self._store_tensor(inference_state, position[0:1])
-        cached = mx.array(constants["maskmem_pos_enc"])
+        cached = as_mx(constants["maskmem_pos_enc"])
         return mx.broadcast_to(cached, (position.shape[0], *cached.shape[1:]))
 
     def remove_object(
@@ -1044,31 +995,17 @@ class SAM2VideoPredictor:
                 position = out["maskmem_pos_enc"]
                 if position is not None:
                     out["maskmem_pos_enc"] = self._get_maskmem_pos_enc(
-                        inference_state, mx.array(position)[keep]
+                        inference_state, as_mx(position)[keep]
                     )
                 out["pred_masks"] = self._store_tensor(
-                    inference_state, mx.array(out["pred_masks"])[keep]
+                    inference_state, as_mx(out["pred_masks"])[keep]
                 )
                 out["obj_ptr"] = out["obj_ptr"][keep]
                 out["object_score_logits"] = out["object_score_logits"][keep]
                 self._add_output_per_object(inference_state, frame_idx, out, storage_key)
         if need_output:
-            temp = inference_state["temp_output_dict_per_obj"]
             for frame_idx in input_frames:
-                is_cond = any(frame_idx in d["cond_frame_outputs"] for d in temp.values())
-                consolidated = self._consolidate_temp_output_across_obj(
-                    inference_state,
-                    frame_idx,
-                    is_cond=is_cond,
-                    run_mem_encoder=False,
-                    consolidate_at_video_res=True,
-                )
                 updated_frames.append(
-                    (
-                        frame_idx,
-                        self._get_orig_video_res_output(
-                            inference_state, consolidated["pred_masks_video_res"]
-                        ),
-                    )
+                    (frame_idx, self._render_temp_frame(inference_state, frame_idx))
                 )
         return inference_state["obj_ids"], updated_frames

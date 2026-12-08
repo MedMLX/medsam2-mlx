@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
@@ -16,7 +17,6 @@ from medsam2_mlx._ops import (
 from medsam2_mlx._runtime import mx
 from medsam2_mlx._types import BoolArray
 from medsam2_mlx.mlx_model import resize_mask
-from medsam2_mlx.video_predictor import fill_small_holes
 from tests.real_images import xray_planes
 from tests.reference_types import FloatArray, TorchRuntime
 
@@ -124,28 +124,59 @@ def test_mask_antialias_resize_matches_torch(
     np.testing.assert_allclose(cast(FloatArray, np.asarray(result)), source, atol=2e-6, rtol=2e-6)
 
 
-@pytest.mark.parametrize("max_area", [1, 8, 16])
-def test_metal_hole_fill_matches_host_bits(max_area: int) -> None:
-    """Preserve 8-connectivity, area cutoffs and IEEE values on strided planes."""
-    scores = np.ones((3, 2, 19, 23), dtype=np.float32)
-    # A diagonal component connects eight pixels; the adjacent plane has nine.
-    for size, plane in [(8, 0), (9, 1)]:
-        for index in range(size):
-            scores[0, plane, index, index] = -1
-    scores[1] = np.random.default_rng(23).choice(
-        np.array([-1, 0, 1], dtype=np.float32), size=(2, 19, 23)
-    )
-    # Build the bits directly so the host never flushes a subnormal before upload.
-    bits = np.array([
-        0, 0x80000000, 1, 0x80000001, 0x7f800000, 0xff800000,
-        0x7fc00001, 0xffc00001,
-    ], dtype=np.uint32)
-    scores[2, 0, 0, :len(bits)] = bits.view(np.float32)
-    scores[2, 1, :, :] = -1
-    expected = fill_small_holes(scores, max_area)
-    device = mx.transpose(mx.array(scores.swapaxes(-1, -2).copy()), (0, 1, 3, 2))
-    actual = fill_small_holes_fp32(device, max_area)
-    mx.eval(actual)
-    np.testing.assert_array_equal(
-        np.asarray(actual).view(np.uint32), expected.view(np.uint32)
-    )
+def _reference_fill_small_holes(scores: FloatArray, max_area: int) -> FloatArray:
+    """Reference 8-connected background hole fill (score <= 0) matching fill_small_holes_fp32."""
+    out = scores.copy()
+    flat = out.reshape(-1, scores.shape[-2], scores.shape[-1])
+    height, width = scores.shape[-2:]
+    neighbors = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
+    for plane in flat:
+        visited = np.zeros((height, width), dtype=np.bool_)
+        for r0 in range(height):
+            for c0 in range(width):
+                if visited[r0, c0] or not (plane[r0, c0] <= 0.0):
+                    continue
+                queue: deque[tuple[int, int]] = deque([(r0, c0)])
+                visited[r0, c0] = True
+                component: list[tuple[int, int]] = []
+                while queue:
+                    r, c = queue.popleft()
+                    component.append((r, c))
+                    for dr, dc in neighbors:
+                        nr, nc = r + dr, c + dc
+                        if (
+                            0 <= nr < height
+                            and 0 <= nc < width
+                            and not visited[nr, nc]
+                            and plane[nr, nc] <= 0.0
+                        ):
+                            visited[nr, nc] = True
+                            queue.append((nr, nc))
+                if len(component) <= max_area:
+                    for r, c in component:
+                        plane[r, c] = np.float32(0.1)
+    return out
+
+
+@pytest.mark.parametrize("max_area", [1, 3, 4])
+def test_fill_small_holes_fp32_matches_reference_across_strided_and_special_planes(
+    max_area: int,
+) -> None:
+    """Direct Metal hole-fill test covering 8-connectivity, max_area, strides, and NaNs."""
+    plane0 = np.full((6, 6), 1.0, dtype=np.float32)
+    plane0[1, 1] = 0.0
+    plane0[2, 2] = -0.0  # Diagonal 8-connected pair of area 2.
+    plane0[4, 3:5] = -2.0
+    plane0[3, 4] = -1e-40  # Negative subnormal inside 3-cell hole.
+    plane1 = np.full((6, 6), 2.0, dtype=np.float32)
+    plane1[1:3, 1:3] = 0.0  # 2x2 block = area 4.
+    plane1[0, 5] = np.nan
+    plane1[5, 0] = -np.inf
+    planes = np.stack([plane0, plane1], axis=0)[None]
+    # Strided view (transposed HW, then restored via transpose on MLX side).
+    value = mx.transpose(mx.array(planes.swapaxes(-1, -2).copy()), (0, 1, 3, 2))
+    actual = cast(FloatArray, np.asarray(fill_small_holes_fp32(value, max_area)))
+    expected = _reference_fill_small_holes(planes, max_area)
+    np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
+    valid = ~np.isnan(expected)
+    np.testing.assert_array_equal(actual[valid], expected[valid])

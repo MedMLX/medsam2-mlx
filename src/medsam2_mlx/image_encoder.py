@@ -222,6 +222,7 @@ class Hiera(nn.Module):
             )
             embed_dim = dim_out
         self.channel_list = [self.blocks[i].dim_out for i in self.stage_ends[::-1]]
+        self._compiled = mx.compile(self._forward, inputs=self.state)
 
     def _get_pos_embed(self, hw: tuple[int, int]) -> array:
         """Add a resized background embedding and a tiled window embedding.
@@ -235,8 +236,8 @@ class Hiera(nn.Module):
         pos = pos + mx.tile(window, reps)
         return mx.transpose(pos, (0, 2, 3, 1))
 
-    def __call__(self, x: array) -> list[array]:
-        """Return each stage endpoint as an NCHW feature map, shallow to deep."""
+    def _forward(self, x: array) -> list[array]:
+        """Compute each stage endpoint as an NCHW feature map, shallow to deep."""
         x = self.patch_embed(x)
         x = x + self._get_pos_embed((x.shape[1], x.shape[2]))
         outputs: list[array] = []
@@ -245,6 +246,10 @@ class Hiera(nn.Module):
             if i in self.stage_ends:
                 outputs.append(mx.transpose(x, (0, 3, 1, 2)))
         return outputs
+
+    def __call__(self, x: array) -> list[array]:
+        """Return each stage endpoint as an NCHW feature map, shallow to deep."""
+        return self._compiled(x)
 
 
 class _NeckLevel(nn.Module):

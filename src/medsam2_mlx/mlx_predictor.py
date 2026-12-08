@@ -13,7 +13,7 @@ from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.typing import ArrayInput
 
 from medsam2_mlx._ops import positive_fp32_mask
-from medsam2_mlx._runtime import import_mlx
+from medsam2_mlx._runtime import as_mx, import_mlx
 from medsam2_mlx._storage import native_memory
 from medsam2_mlx._types import (
     BoolArray,
@@ -29,9 +29,9 @@ from medsam2_mlx._types import (
 from medsam2_mlx.mlx_weights import load_network
 from medsam2_mlx.request import MedSAM2RuntimeConfig
 from medsam2_mlx.sam2_base import MedSAM2Model
-from medsam2_mlx.video_predictor import SAM2VideoPredictor, fill_small_holes
+from medsam2_mlx.video_predictor import SAM2VideoPredictor
 
-__all__ = ["MedSAM2MLXPredictor", "PreparedVideoFrames", "build_predictor", "fill_small_holes"]
+__all__ = ["MedSAM2MLXPredictor", "PreparedVideoFrames", "build_predictor"]
 
 # Upstream's fill_hole_area for the NPZ predictor (pixels of the low-resolution mask).
 FILL_HOLE_AREA = 8
@@ -238,15 +238,24 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
             arrays = [pred_masks, compact["obj_ptr"], compact["object_score_logits"]]
             if compact["maskmem_features"] is not None:
                 arrays.append(native_memory(compact["maskmem_features"]))
-        finite = [mx.all(mx.isfinite(value)) for value in arrays]
-        mx.async_eval(*arrays, *outputs, *finite)
+        all_finite = (
+            mx.all(mx.stack([mx.all(mx.isfinite(value)) for value in arrays]))
+            if arrays
+            else None
+        )
+        if all_finite is not None:
+            mx.async_eval(*arrays, *outputs, all_finite)
+        elif outputs:
+            mx.async_eval(*outputs)
         # Validate caller-supplied host frames in the order they are returned.
         if next_frame_idx is not None and (
             self._prefetch_host_frames or not inference_state["offload_video_to_cpu"]
         ):
             self._prefetch_image_feature(inference_state, next_frame_idx)
-        if not all(bool(flag.item()) for flag in finite):
-            raise ValueError("MedSAM2 MLX produced nonfinite output")
+        if all_finite is not None:
+            mx.eval(all_finite)
+            if not bool(all_finite.item()):
+                raise ValueError("MedSAM2 MLX produced nonfinite output")
 
     def _host(self, masks: Tensor) -> FloatArray | BoolArray:
         """Export original-size logits as FP32, or Boolean masks for the file runner.
@@ -255,7 +264,7 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         only here: resizing a binary low-resolution mask changes the foreground.
         """
         mx = import_mlx()
-        masks = mx.array(masks).astype(mx.float32)
+        masks = as_mx(masks).astype(mx.float32)
         if self._binary_output:
             masks = positive_fp32_mask(masks)
         mx.eval(masks)
@@ -315,9 +324,7 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         frame_idx: int,
         obj_id: int,
         need_output: Literal[True] = True,
-    ) -> tuple[int, list[int], FloatArray | BoolArray]:
-        """Clear one object frame prompt and optionally return updated host masks."""
-        ...
+    ) -> tuple[int, list[int], FloatArray | BoolArray]: ...
 
     @overload
     def clear_all_prompts_in_frame(
@@ -326,16 +333,12 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         frame_idx: int,
         obj_id: int,
         need_output: Literal[False],
-    ) -> None:
-        """Clear one object frame prompt and optionally return updated host masks."""
-        ...
+    ) -> None: ...
 
     @overload
     def clear_all_prompts_in_frame(
         self, inference_state: SessionState, frame_idx: int, obj_id: int, need_output: bool
-    ) -> tuple[int, list[int], FloatArray | BoolArray] | None:
-        """Clear one object frame prompt and optionally return updated host masks."""
-        ...
+    ) -> tuple[int, list[int], FloatArray | BoolArray] | None: ...
 
     def clear_all_prompts_in_frame(
         self,

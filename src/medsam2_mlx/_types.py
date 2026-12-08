@@ -144,14 +144,6 @@ class SessionState(TypedDict):
     history_cursor: NotRequired[tuple[int, bool]]
 
 
-class ConnectedComponents(Protocol):
-    def label(
-        self, input: HostArray, structure: HostArray | None = None, output: None = None
-    ) -> tuple[npt.NDArray[np.signedinteger], int]:
-        """Label connected components and return their integer labels and count."""
-        ...
-
-
 type NumericArray = npt.NDArray[np.number]
 type BoolArray = npt.NDArray[np.bool_]
 type BoxCoordinates = tuple[float, float, float, float]
