@@ -10,17 +10,16 @@ override them:
 - `MEDMLX_TEST_REFERENCES`: `work/real-reference`, containing the regenerated
   `runner_reference.npz`, `runner_run.npz`, and `reference_small.npz`.
 
-Generate the references with the MedSAM2 runner recorder, passing a clean
-checkout of the revision in `tests/reference_cases.py` via `--medsam2-source`
-and the reference directory via `--output-dir`. Use the same CT and X-ray
-when recording and testing. The generated arrays include image crops, so keep
+Supply `runner_reference.npz` and `runner_run.npz` from the upstream runner
+recording for the CT and X-ray above. The arrays include image crops, so keep
 the reference directory outside Git.
 
-Generate the reduced-graph reference from the pinned source and CT with:
+Generate `reference_small.npz` from the CT and the upstream revision pinned in
+`tests/reference_cases.py`:
 
 ```sh
 python -m tests.record_small_reference \
-  --medsam2-source "$MEDSAM2_SOURCE_ROOT" \
+  --medsam2-source "${MEDSAM2_SOURCE_ROOT:-$HOME/.cache/medmlx/test-data/medsam2-source}" \
   --output-dir "${MEDMLX_TEST_REFERENCES:-work/real-reference}"
 ```
 
