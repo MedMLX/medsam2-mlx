@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -241,6 +242,15 @@ class NiftiImage(Protocol):
         ...
     def set_sform(self, affine: HostArray | None, code: int | str | None = None) -> None:
         """Set the sform affine and optional code."""
+        ...
+    def to_filename(self, filename: Path) -> None:
+        """Write the image to a path using its format."""
+        ...
+    def to_stream(self, io_obj: io.IOBase) -> None:
+        """Serialize the complete single-file NIfTI to a stream."""
+        ...
+    def set_filename(self, filename: str) -> None:
+        """Record the file path on the image's file map."""
         ...
 
 

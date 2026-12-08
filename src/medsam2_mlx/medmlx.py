@@ -25,6 +25,7 @@ from medmlx_core.errors import (
 from medmlx_core.files import PathLike, output_targets, publish
 from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.prompts import medsam2_prompt_payload
+from medmlx_core.volumes import save_nifti
 from medmlx_core.weights import weights_file, weights_revision
 
 from medsam2_mlx._types import (
@@ -1295,11 +1296,12 @@ def run(
     except (RuntimeError, ValueError) as error:
         raise ModelExecutionError(f"medsam2 failed during execution: {error}") from error
 
-    nib = _nibabel()
     labels = mask_volume.reshape(source.shape[::-1]).T
     image = cast(NiftiConstructor, source.__class__)(labels, None, header=source.header)
     image.set_data_dtype(np.uint16)
-    writes: dict[Path, Callable[[Path], object]] = {mask_output: lambda path: nib.save(image, path)}
+    writes: dict[Path, Callable[[Path], object]] = {
+        mask_output: lambda path: save_nifti(image, path)
+    }
     if session.num_frames == 1:
         writes[preview_output] = lambda path: save_overlay(
             _pil_from_uint8(stack[0]), mask_volume[0] > 0, prompt_tuple, path
