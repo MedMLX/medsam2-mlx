@@ -353,7 +353,7 @@ class SAM2VideoPredictor:
             run_mem_encoder=False,
             prev_sam_mask_logits=prev_sam_mask_logits,
         )
-        self._finish_frame(inference_state, (current_out, pred_masks), (), None)
+        self._finish_frame(inference_state, (current_out, pred_masks), (), range(0))
         obj_temp[storage_key][frame_idx] = current_out
         return frame_idx, inference_state["obj_ids"], self._render_temp_frame(
             inference_state, frame_idx, is_cond=is_cond
@@ -611,13 +611,6 @@ class SAM2VideoPredictor:
             end_frame_idx = min(start_frame_idx + max_frame_num_to_track, num_frames - 1)
             order = range(start_frame_idx, end_frame_idx + 1)
         for position, frame_idx in enumerate(order):
-            # The next frame's image features are requested early when it will need
-            # inference; a predictor may start computing them while this frame runs.
-            next_frame_idx = order[position + 1] if position + 1 < len(order) else None
-            if next_frame_idx is not None and any(
-                next_frame_idx in frames for frames in consolidated_frame_inds.values()
-            ):
-                next_frame_idx = None
             frame: tuple[FrameOutput, array] | None = None
             if frame_idx in consolidated_frame_inds["cond_frame_outputs"]:
                 storage_key = "cond_frame_outputs"
@@ -642,7 +635,7 @@ class SAM2VideoPredictor:
                 )
                 frame = (current_out, pred_masks)
             video_res_masks = self._get_orig_video_res_output(inference_state, pred_masks)
-            self._finish_frame(inference_state, frame, (video_res_masks,), next_frame_idx)
+            self._finish_frame(inference_state, frame, (video_res_masks,), order[position + 1:])
             if frame is not None:
                 output_dict[storage_key][frame_idx] = current_out
             self._add_output_per_object(inference_state, frame_idx, current_out, storage_key)
@@ -805,23 +798,20 @@ class SAM2VideoPredictor:
         """Encode one session frame into backbone features."""
         return self.model.forward_image(self._frame(inference_state, frame_idx))
 
-    def _prefetch_image_feature(self, inference_state: SessionState, frame_idx: int) -> None:
-        """Hint that propagation will track ``frame_idx`` next; the base class ignores it."""
-
     def _finish_frame(
         self,
         inference_state: SessionState,
         frame: tuple[FrameOutput, array] | None,
         outputs: Sequence[array],
-        next_frame_idx: int | None,
+        upcoming: range,
     ) -> None:
         """Complete one frame before its output is stored or returned.
 
         ``frame`` is a newly predicted ``(compact output, device mask logits)`` pair,
         or ``None`` for a stored output. ``outputs`` are derived arrays the caller
-        receives, and ``next_frame_idx`` the next frame propagation will predict.
+        receives, and ``upcoming`` gives the remaining frame indices in propagation order.
         The lazy base class does nothing; subclasses may evaluate, validate and
-        start encoding ``next_frame_idx``.
+        start encoding upcoming frames.
         """
 
     def _get_image_feature(
@@ -832,6 +822,11 @@ class SAM2VideoPredictor:
         if backbone is None:
             backbone = self._compute_image_feature(inference_state, frame_idx)
             inference_state["cached_features"] = {frame_idx: backbone}
+        return self._expand_image_feature(backbone, batch_size)
+
+    @staticmethod
+    def _expand_image_feature(backbone: ImageFeatures, batch_size: int) -> ImageFeatures:
+        """Broadcast one encoded frame to the objects being tracked."""
         return {
             "vision_features": mx.broadcast_to(
                 backbone["vision_features"], (batch_size, *backbone["vision_features"].shape[1:])

@@ -174,18 +174,25 @@ def _compare_masks(actual: HostArray, expected: HostArray) -> tuple[float, float
 SESSION_RTOL = 1e-4
 
 
-@pytest.mark.parametrize("offload", [False, True], ids=["device", "offloaded"])
-@pytest.mark.parametrize("postprocessing", [False, True], ids=["raw", "post"])
+@pytest.mark.parametrize(
+    ("postprocessing", "offload", "frame_batch_size"),
+    [(False, False, 1), (True, False, 1), (False, True, 1), (True, True, 1), (True, False, 2)],
+)
 def test_session_matches_reference(
     state_dict: dict[str, HostArray],
     reference: dict[str, HostArray],
     postprocessing: bool,
     offload: bool,
+    frame_batch_size: int,
 ) -> None:
     """Compare session prompt and propagation results with recorded source cases."""
     model = load_small_model(state_dict, apply_postprocessing=postprocessing)
     predictor = build_predictor(
-        MedSAM2RuntimeConfig(apply_postprocessing=postprocessing), model=model
+        MedSAM2RuntimeConfig(
+            apply_postprocessing=postprocessing, frame_batch_size=frame_batch_size,
+            frame_cache_bytes=1024 * 1024 if frame_batch_size == 2 else None,
+        ),
+        model=model,
     )
 
     def init_state(images: HostArray, height: int, width: int) -> SessionState:

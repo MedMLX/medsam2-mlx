@@ -89,13 +89,16 @@ class MedSAM2RuntimeConfig:
     ``apply_postprocessing`` enables upstream's dynamic multimask fallback, binarized
     click masks in memory, and filling of holes up to 8 pixels. The two offload flags
     keep the frame stack and the per-frame masks/memories in host memory instead of on
-    the device; computation still runs on Metal.
+    the device; computation still runs on Metal. ``frame_batch_size`` controls how many
+    independent frames can share an encoder call during propagation.
     """
 
     checkpoint: Path | None = None
     apply_postprocessing: bool = True
     offload_video_to_cpu: bool = False
     offload_state_to_cpu: bool = False
+    frame_batch_size: int = 1
+    frame_cache_bytes: int | None = None
 
 
 __all__ = [

@@ -17,6 +17,7 @@ from medmlx_core.typing import HostArray
 if TYPE_CHECKING:
     from mlx.core import array
 
+    from medsam2_mlx._frame_cache import FrameFeatureCache
     from medsam2_mlx.mlx_predictor import PreparedVideoFrames
 
 type FloatArray = npt.NDArray[np.float32]
@@ -141,6 +142,8 @@ class SessionState(TypedDict):
     tracking_has_started: bool
     frames_already_tracked: dict[int, FrameTracking]
     keep_image_features: NotRequired[bool]
+    prefetched_features: NotRequired[dict[int, ImageFeatures]]
+    frame_cache: NotRequired[FrameFeatureCache]
     history_cursor: NotRequired[tuple[int, bool]]
 
 

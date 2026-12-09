@@ -12,6 +12,7 @@ import numpy as np
 from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.typing import ArrayInput
 
+from medsam2_mlx._frame_cache import FrameFeatureCache
 from medsam2_mlx._ops import positive_fp32_mask
 from medsam2_mlx._runtime import as_mx, import_mlx
 from medsam2_mlx._storage import native_memory
@@ -75,9 +76,19 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         retain_history: bool = True,
         _binary_output: bool = False,
         _prefetch_host_frames: bool = False,
+        frame_batch_size: int = 1,
+        frame_cache_bytes: int | None = None,
     ) -> None:
         """Attach a model and configure internal mask export and frame prefetching."""
         super().__init__(model, fill_hole_area=fill_hole_area, retain_history=retain_history)
+        if type(frame_batch_size) is not int or frame_batch_size < 1:
+            raise ValueError("frame_batch_size must be a positive integer")
+        if frame_cache_bytes is not None and (
+            type(frame_cache_bytes) is not int or frame_cache_bytes < 0
+        ):
+            raise ValueError("frame_cache_bytes must be a nonnegative integer")
+        self.frame_cache_bytes = frame_cache_bytes
+        self.frame_batch_size = frame_batch_size
         self._binary_output = _binary_output
         self._prefetch_host_frames = _prefetch_host_frames
 
@@ -134,9 +145,13 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
             offload_video_to_cpu=offload_video_to_cpu,
             offload_state_to_cpu=offload_state_to_cpu,
             async_loading_frames=async_loading_frames,
-            eager_first_frame=eager_first_frame,
+            eager_first_frame=False,
         )
         state["keep_image_features"] = False
+        if self.frame_cache_bytes is not None:
+            state["frame_cache"] = FrameFeatureCache(self.frame_cache_bytes)
+        if eager_first_frame:
+            self._get_image_feature(state, frame_idx=0, batch_size=1)
         return state
 
     def _frame(self, inference_state: SessionState, frame_idx: int) -> array:
@@ -165,8 +180,16 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         reseeding after ``reset_state``; features are deterministic, so reuse does not
         change outputs.
         """
+        if (bounded := inference_state.get("frame_cache")) is not None:
+            backbone = bounded.get(frame_idx)
+            if backbone is None:
+                backbone = self._encode_frame(inference_state, frame_idx)
+                bounded.store({frame_idx: backbone})
+            return self._expand_image_feature(backbone, batch_size)
         cache = inference_state["cached_features"]
         backbone = cache.get(frame_idx)
+        if backbone is None and (pending := inference_state.get("prefetched_features")):
+            backbone = pending.pop(frame_idx, None)
         if backbone is None:
             backbone = self._encode_frame(inference_state, frame_idx)
         if inference_state.get("keep_image_features"):
@@ -185,11 +208,60 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
             inference_state["cached_features"] = kept
         return super()._get_image_feature(inference_state, frame_idx, batch_size)
 
-    def _prefetch_image_feature(self, inference_state: SessionState, frame_idx: int) -> None:
-        """Start encoding the next frame to propagate, keeping it beside the current one."""
-        cache = inference_state["cached_features"]
-        if frame_idx not in cache:
-            cache[frame_idx] = self._encode_frame(inference_state, frame_idx)
+    def _prefetch_image_features(self, state: SessionState, upcoming: range) -> None:
+        """Queue contiguous uncached frames from this propagation pass in one encoder call."""
+        if not upcoming:
+            state.pop("prefetched_features", None)
+            return
+        cache = state["cached_features"]
+        pending = state.get("prefetched_features", {})
+        stored = state["consolidated_frame_inds"]
+        bounded = state.get("frame_cache")
+        count = self.frame_batch_size
+        if bounded is not None and bounded.frame_bytes:
+            count = min(count, bounded.limit // bounded.frame_bytes)
+        if count > 1:
+            mx = import_mlx()
+            limit = int(mx.device_info()["max_recommended_working_set_size"])
+            headroom = max(0, limit - mx.get_active_memory())
+            # A completed forward's process-wide peak is a conservative estimate
+            # for one more encoder lane. Include free capacity only once.
+            count = min(count, headroom // max(1, mx.get_peak_memory()))
+        wanted: list[int] = []
+        for index in upcoming[:count]:
+            if (
+                index in cache or index in pending or (bounded is not None and index in bounded)
+                or index in stored["cond_frame_outputs"]
+                or index in stored["non_cond_frame_outputs"]
+            ):
+                break
+            wanted.append(index)
+        if not wanted:
+            return
+        if len(wanted) == 1:
+            state.pop("prefetched_features", None)
+            feature = self._encode_frame(state, wanted[0])
+            if bounded is None:
+                cache[wanted[0]] = feature
+            else:
+                bounded.store({wanted[0]: feature})
+            return
+        mx = import_mlx()
+        frames = mx.concatenate([self._frame(state, index) for index in wanted], axis=0)
+        encoded = self.model.forward_image(frames)
+        mx.async_eval(encoded["backbone_fpn"], encoded["vision_pos_enc"])
+        group = {
+            index: ImageFeatures(
+                backbone_fpn=[value[i : i + 1] for value in encoded["backbone_fpn"]],
+                vision_pos_enc=[value[i : i + 1] for value in encoded["vision_pos_enc"]],
+                vision_features=encoded["vision_features"][i : i + 1],
+            )
+            for i, index in enumerate(wanted)
+        }
+        if bounded is None:
+            state["prefetched_features"] = group
+        else:
+            bounded.store(group)
 
     def _encode_frame(self, inference_state: SessionState, frame_idx: int) -> ImageFeatures:
         """Queue one frame's encoder graph on Metal without waiting for it.
@@ -222,7 +294,7 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         inference_state: SessionState,
         frame: tuple[FrameOutput, array] | None,
         outputs: Sequence[array],
-        next_frame_idx: int | None,
+        upcoming: range,
     ) -> None:
         """Evaluate a frame with its outputs and reject nonfinite masks, pointers or memory.
 
@@ -248,10 +320,8 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         elif outputs:
             mx.async_eval(*outputs)
         # Validate caller-supplied host frames in the order they are returned.
-        if next_frame_idx is not None and (
-            self._prefetch_host_frames or not inference_state["offload_video_to_cpu"]
-        ):
-            self._prefetch_image_feature(inference_state, next_frame_idx)
+        if self._prefetch_host_frames or not inference_state["offload_video_to_cpu"]:
+            self._prefetch_image_features(inference_state, upcoming)
         if all_finite is not None:
             mx.eval(all_finite)
             if not bool(all_finite.item()):
@@ -414,4 +484,6 @@ def build_predictor(
         retain_history=retain_history,
         _binary_output=_binary_output,
         _prefetch_host_frames=_prefetch_host_frames,
+        frame_batch_size=runtime.frame_batch_size,
+        frame_cache_bytes=runtime.frame_cache_bytes,
     )

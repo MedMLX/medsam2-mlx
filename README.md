@@ -69,6 +69,8 @@ four MedSAM2 checkpoints; pass that folder as `weights_path` and the file name a
 | `hu_window` | Optional `(lower, upper)` clip before min-max scaling to uint8 |
 | `propagation` | `"none"` (default), `"forward"`, `"reverse"` or `"both"` |
 | `slice_range` | Optional inclusive `[start, end]` that contains every prompt's slice |
+| `frame_cache_bytes` | Optional byte limit for reusable image-encoder features. Least-recently-used batches are evicted together. A zero limit recomputes frames on demand. |
+| `frame_batch_size` | Maximum consecutive slices to encode together ahead of propagation. Defaults to `1`. Available MLX memory and the frame-cache budget can reduce the batch. Larger batches can change FP32 rounding. |
 | `stop_after_empty` | `8` by default: stop each propagation direction after that many consecutive slices with no foreground; `None` tracks the whole volume as upstream does |
 | `apply_postprocessing` | `True` by default: upstream stability fallback, binarized click memory and hole filling |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |

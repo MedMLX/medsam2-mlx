@@ -658,9 +658,18 @@ def run(
     slice_range: Sequence[int] | None = None,
     stop_after_empty: int | None = 8,
     apply_postprocessing: bool = True,
+    frame_batch_size: int = 1,
+    frame_cache_bytes: int | None = None,
     overwrite: bool = False,
 ) -> RunnerResult:
     """Segment one or more prompted objects in a volume or frame stack, optionally propagated."""
+    frame_batch_size = _require_int("frame_batch_size", frame_batch_size)
+    if frame_batch_size < 1:
+        raise InvalidInputError("frame_batch_size must be a positive integer")
+    if frame_cache_bytes is not None:
+        frame_cache_bytes = _require_int("frame_cache_bytes", frame_cache_bytes)
+        if frame_cache_bytes < 0:
+            raise InvalidInputError("frame_cache_bytes must be nonnegative")
     apply_postprocessing = _require_bool("apply_postprocessing", apply_postprocessing)
     if not isinstance(cast(object, checkpoint), str) or Path(checkpoint).name != checkpoint:
         raise InvalidInputError("MedSAM2 checkpoint must be a file name inside the model folder")
@@ -713,7 +722,10 @@ def run(
 
     weights = weights_file("medsam2", weights_path, checkpoint)
     _require_distinct_outputs((mask_output, preview_output), (weights,))
-    runtime = MedSAM2RuntimeConfig(checkpoint=weights, apply_postprocessing=apply_postprocessing)
+    runtime = MedSAM2RuntimeConfig(
+        checkpoint=weights, apply_postprocessing=apply_postprocessing,
+        frame_batch_size=frame_batch_size, frame_cache_bytes=frame_cache_bytes,
+    )
     predictor = _build_predictor(runtime, weights)
     try:
         session = create_session(stack, predictor, runtime)
