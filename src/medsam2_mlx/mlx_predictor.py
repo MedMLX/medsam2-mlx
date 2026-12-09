@@ -225,8 +225,9 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
             limit = int(mx.device_info()["max_recommended_working_set_size"])
             headroom = max(0, limit - mx.get_active_memory())
             # A completed forward's process-wide peak is a conservative estimate
-            # for one more encoder lane. Include free capacity only once.
-            count = min(count, headroom // max(1, mx.get_peak_memory()))
+            # for one more encoder lane. Include free capacity only once. One frame
+            # is still read ahead with no headroom, as it is at a batch size of one.
+            count = max(1, min(count, headroom // max(1, mx.get_peak_memory())))
         wanted: list[int] = []
         for index in upcoming[:count]:
             if (
