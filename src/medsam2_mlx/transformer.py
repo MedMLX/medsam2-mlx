@@ -199,12 +199,16 @@ class TwoWayTransformer(nn.Module):
             embedding_dim, num_heads, downsample_rate=attention_downsample_rate
         )
         self.norm_final_attn = LayerNorm(embedding_dim)
-        self._compiled = mx.compile(self._forward, inputs=self.state)
 
-    def _forward(
+    def __call__(
         self, image_embedding: array, image_pe: array, point_embedding: array
     ) -> tuple[array, array]:
-        """Run the two-way transformer layers and final token-to-image attention."""
+        """Update tokens and image features.
+
+        ``image_embedding`` and ``image_pe`` are (B, C, H, W) (``image_pe`` may have batch
+        1 or B); ``point_embedding`` is (B, N, C). Returns the refined tokens (B, N, C) and
+        the refined image features as a sequence (B, H * W, C).
+        """
         b, c, h, w = image_embedding.shape
         image_embedding = mx.transpose(mx.reshape(image_embedding, (b, c, h * w)), (0, 2, 1))
         image_pe = mx.transpose(mx.reshape(image_pe, (image_pe.shape[0], c, h * w)), (0, 2, 1))
@@ -216,14 +220,3 @@ class TwoWayTransformer(nn.Module):
         k = keys + image_pe
         queries = self.norm_final_attn(queries + self.final_attn_token_to_image(q, k, keys))
         return queries, keys
-
-    def __call__(
-        self, image_embedding: array, image_pe: array, point_embedding: array
-    ) -> tuple[array, array]:
-        """Update tokens and image features.
-
-        ``image_embedding`` and ``image_pe`` are (B, C, H, W) (``image_pe`` may have batch
-        1 or B); ``point_embedding`` is (B, N, C). Returns the refined tokens (B, N, C) and
-        the refined image features as a sequence (B, H * W, C).
-        """
-        return self._compiled(image_embedding, image_pe, point_embedding)

@@ -73,26 +73,6 @@ class MemoryAttention(nn.Module):
             for _ in range(num_layers)
         ]
         self.norm = LayerNorm(d_model)
-        self._compiled = mx.compile(self._forward, inputs=self.state)
-        self._shape_counts: dict[tuple[tuple[int, ...], tuple[int, ...], int], int] = {}
-
-    def _forward(
-        self,
-        curr: array,
-        memory: array,
-        curr_pos: array,
-        memory_pos: array,
-        num_obj_ptr_tokens: int = 0,
-    ) -> array:
-        """Execute memory-conditioned attention layers."""
-        # Upstream adds the current frame's position encoding to the input at weight 0.1.
-        output = curr + 0.1 * curr_pos
-        output = mx.transpose(output, (1, 0, 2))
-        memory = mx.transpose(memory, (1, 0, 2))
-        memory_pos = mx.transpose(memory_pos, (1, 0, 2))
-        for layer in self.layers:
-            output = layer(output, memory, memory_pos, num_k_exclude_rope=num_obj_ptr_tokens)
-        return mx.transpose(self.norm(output), (1, 0, 2))
 
     def __call__(
         self,
@@ -121,10 +101,11 @@ class MemoryAttention(nn.Module):
         """
         if curr.shape[1] != memory.shape[1]:
             raise ValueError("Batch size must be the same for curr and memory")
-        # Ramp-up memory lengths run at most once per direction; compile steady-state shapes.
-        key = (tuple(curr.shape), tuple(memory.shape), num_obj_ptr_tokens)
-        count = self._shape_counts.get(key, 0) + 1
-        self._shape_counts[key] = count
-        if count >= 3:
-            return self._compiled(curr, memory, curr_pos, memory_pos, num_obj_ptr_tokens)
-        return self._forward(curr, memory, curr_pos, memory_pos, num_obj_ptr_tokens)
+        # Upstream adds the current frame's position encoding to the input at weight 0.1.
+        output = curr + 0.1 * curr_pos
+        output = mx.transpose(output, (1, 0, 2))
+        memory = mx.transpose(memory, (1, 0, 2))
+        memory_pos = mx.transpose(memory_pos, (1, 0, 2))
+        for layer in self.layers:
+            output = layer(output, memory, memory_pos, num_k_exclude_rope=num_obj_ptr_tokens)
+        return mx.transpose(self.norm(output), (1, 0, 2))
