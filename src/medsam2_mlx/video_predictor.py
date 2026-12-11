@@ -635,14 +635,15 @@ class SAM2VideoPredictor:
                 )
                 frame = (current_out, pred_masks)
             video_res_masks = self._get_orig_video_res_output(inference_state, pred_masks)
-            self._finish_frame(inference_state, frame, (video_res_masks,), order[position + 1:])
+            exported_masks = self._prepare_output_tensor(video_res_masks)
+            self._finish_frame(inference_state, frame, (exported_masks,), order[position + 1:])
             if frame is not None:
                 output_dict[storage_key][frame_idx] = current_out
             self._add_output_per_object(inference_state, frame_idx, current_out, storage_key)
             inference_state["frames_already_tracked"][frame_idx] = {"reverse": reverse}
             if not self.retain_history:
                 self._prune_history(inference_state, frame_idx, reverse)
-            yield frame_idx, obj_ids, video_res_masks
+            yield frame_idx, obj_ids, exported_masks
 
     def _prune_history(self, state: SessionState, frame_idx: int, reverse: bool) -> None:
         """Keep every prompt/correction and only the next frame's spatial and pointer lookbacks."""
@@ -797,6 +798,10 @@ class SAM2VideoPredictor:
     ) -> ImageFeatures:
         """Encode one session frame into backbone features."""
         return self.model.forward_image(self._frame(inference_state, frame_idx))
+
+    def _prepare_output_tensor(self, masks: array) -> array:
+        """Hook for subclasses exporting transformed masks before async evaluation."""
+        return masks
 
     def _finish_frame(
         self,

@@ -14,6 +14,8 @@ from medsam2_mlx._types import BoolArray, HostArray, NiftiImage, NiftiRuntime, N
 from medsam2_mlx.request import MedSAM2Prompt
 
 if TYPE_CHECKING:
+    from medmlx_core.typing import MlxRuntime
+    from mlx.core import array
     from PIL.Image import Image as PILImage
 
 FRAME_SUFFIXES = (".jpg", ".jpeg")
@@ -260,6 +262,24 @@ class PreparedStack:
         prepared = np.empty((3, 512, 512), dtype=np.float32)
         _prepare_frame(self._stack[index], out=prepared)
         return prepared
+
+    def _mlx_frame(self, index: int, mx: MlxRuntime) -> array:
+        """Resize on host as uint8 and normalize via a cached (3, 256) Metal LUT."""
+        from PIL import Image
+
+        image = Image.fromarray(self._stack[index].astype(np.uint8))
+        if image.size != (512, 512):
+            image = image.resize((512, 512), resample=Image.Resampling.BICUBIC)
+        pixels = mx.array(np.asarray(image, dtype=np.uint8))
+        return _mlx_normalization_table(mx)[:, pixels][None]
+
+
+@cache
+def _mlx_normalization_table(mx: MlxRuntime) -> array:
+    """Cache the (3, 256) float32 ImageNet normalization table on Metal."""
+    table = mx.array(_normalization_table(), dtype=mx.float32)
+    mx.eval(table)
+    return table
 
 
 def load_source_aligned_mask(

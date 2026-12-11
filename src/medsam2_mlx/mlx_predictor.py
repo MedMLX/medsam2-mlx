@@ -13,6 +13,7 @@ from medmlx_core.errors import AssetNotReadyError
 from medmlx_core.typing import ArrayInput
 
 from medsam2_mlx._frame_cache import FrameFeatureCache
+from medsam2_mlx._inputs import PreparedStack
 from medsam2_mlx._ops import positive_fp32_mask
 from medsam2_mlx._runtime import as_mx, import_mlx
 from medsam2_mlx._storage import native_memory
@@ -157,7 +158,10 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
     def _frame(self, inference_state: SessionState, frame_idx: int) -> array:
         """Return frame ``frame_idx`` as a (1, 3, S, S) array; host frames must be finite FP32."""
         mx = import_mlx()
-        frame = inference_state["images"][frame_idx]
+        images = inference_state["images"]
+        if type(images) is PreparedStack and self.image_size == 512:
+            return images._mlx_frame(frame_idx, mx)
+        frame = images[frame_idx]
         if tuple(frame.shape) != (3, self.image_size, self.image_size):
             raise ValueError(
                 f"MedSAM2 frames must have shape (3, {self.image_size}, {self.image_size})"
@@ -328,6 +332,12 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
             if not bool(all_finite.item()):
                 raise ValueError("MedSAM2 MLX produced nonfinite output")
 
+    def _prepare_output_tensor(self, masks: array) -> array:
+        """Convert resized logits into the caller-requested output tensor on Metal."""
+        mx = import_mlx()
+        masks = masks.astype(mx.float32)
+        return positive_fp32_mask(masks) if self._binary_output else masks
+
     def _host(self, masks: Tensor) -> FloatArray | BoolArray:
         """Export original-size logits as FP32, or Boolean masks for the file runner.
 
@@ -335,11 +345,14 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         only here: resizing a binary low-resolution mask changes the foreground.
         """
         mx = import_mlx()
-        masks = as_mx(masks).astype(mx.float32)
+        tensor = as_mx(masks)
         if self._binary_output:
-            masks = positive_fp32_mask(masks)
-        mx.eval(masks)
-        return cast(FloatArray | BoolArray, np.asarray(masks))
+            if tensor.dtype != mx.bool_:
+                tensor = positive_fp32_mask(tensor.astype(mx.float32))
+        else:
+            tensor = tensor.astype(mx.float32)
+        mx.eval(tensor)
+        return cast(FloatArray | BoolArray, np.asarray(tensor))
 
     def add_new_points_or_box(
         self,
