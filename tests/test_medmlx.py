@@ -6,6 +6,7 @@ is not part of this repository.
 
 from __future__ import annotations
 
+import gzip
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import cast
@@ -107,6 +108,8 @@ def _check_outputs(
     assert labels.get_data_dtype() == np.uint16
     data = np.asanyarray(labels.dataobj)
     assert data.dtype == np.uint16
+    if len(source.shape) == 2:
+        assert np.isin(data, [0, *result["details"]["object_ids"]]).all()
     # The upstream label volume is in SimpleITK (z, y, x) order.
     assert np.array_equal(data.T.reshape(expected["masks"].shape), expected["masks"])
     # The CT example's mask overlay; point prompts also draw markers, so skip those.
@@ -132,6 +135,95 @@ def test_nifti_stacks_match_upstream_ct_reader(
     assert np.array_equal(stack, expected)
 
 
+@pytest.mark.parametrize("suffix", [".nii", ".nii.gz"])
+@pytest.mark.parametrize("dtype", [np.int32, np.float64])
+def test_scaled_nifti_preserves_file_order_and_reader_rounding(
+    tmp_path: Path, suffix: str, dtype: type[np.int32] | type[np.float64]
+) -> None:
+    """Check a partial final block and values outside float32's exact integer range."""
+    path = tmp_path / f"scaled{suffix}"
+    values = np.arange(17 * 256 * 257, dtype=dtype).reshape(17, 256, 257) + 2**24
+    image = nib.Nifti1Image(values, np.eye(4))
+    image.header.set_slope_inter(0.75, -1.25)
+    nib.save(image, path)
+    out_type = np.float64 if dtype is np.float64 else np.float32
+    expected = (values.astype(out_type).astype(np.float64) * 0.75 - 1.25).astype(out_type)
+
+    _, actual = medmlx.read_nifti(path)
+
+    np.testing.assert_array_equal(actual, expected.T, strict=True)
+
+
+def test_short_gzip_payload_is_rejected(tmp_path: Path) -> None:
+    """A valid gzip stream can still end in the middle of the voxel payload."""
+    path = tmp_path / "short.nii.gz"
+    nib.save(nib.Nifti1Image(np.ones((3, 5, 7), dtype=np.int16), np.eye(4)), path)
+    path.write_bytes(gzip.compress(gzip.decompress(path.read_bytes())[:-1]))
+    with pytest.raises(InvalidInputError, match="Unreadable MedSAM2 NIfTI"):
+        medmlx.read_nifti(path)
+
+
+def test_swapped_float64_scaling_preserves_precision(tmp_path: Path) -> None:
+    """Stored byte order must not affect the reader's float64 scaling."""
+    path = tmp_path / "swapped.nii.gz"
+    values = np.arange(24, dtype=np.float64).reshape(2, 3, 4) + 2**24
+    header = nib.Nifti1Image(values, np.eye(4)).header.as_byteswapped()
+    image = nib.Nifti1Image(values, np.eye(4), header)
+    image.header.set_slope_inter(0.75, -1.25)
+    nib.save(image, path)
+    _, actual = medmlx.read_nifti(path)
+    np.testing.assert_array_equal(actual, values.T * 0.75 - 1.25, strict=True)
+
+
+@pytest.mark.parametrize("window", [None, (-200.0, 300.0)])
+def test_gzip_checksum_is_required_after_last_voxel(
+    tmp_path: Path, window: tuple[float, float] | None
+) -> None:
+    """Both the full and windowed readers must validate the compressed stream."""
+    path = tmp_path / "damaged.nii.gz"
+    values = np.zeros((256, 256, 5), dtype=np.int16)
+    nib.save(nib.Nifti1Image(values, np.eye(4)), path)
+    data = bytearray(path.read_bytes())
+    data[-8] ^= 1
+    path.write_bytes(data)
+    with pytest.raises(InvalidInputError, match="Unreadable MedSAM2 NIfTI"):
+        medmlx.load_image_stack(path, hu_window=window)
+
+
+@pytest.mark.parametrize("dtype", [np.int16, np.uint16, np.float32, np.float64])
+@pytest.mark.parametrize("window", [(-8.0, 96.0), (-8.0, 280.0), (-900.0, 650.0), (480.0, 500.0)])
+def test_windowed_gzip_preserves_one_scale(
+    tmp_path: Path,
+    dtype: type[np.int16] | type[np.uint16] | type[np.float32] | type[np.float64],
+    window: tuple[float, float],
+) -> None:
+    """Cover early, late, absent and coincident extrema across multiple reads."""
+    path = tmp_path / "windowed.nii.gz"
+    values = np.linspace(-64, 300, 11 * 256 * 257, dtype=dtype).reshape(11, 256, 257)
+    values[:, 0, 0] = 99.0
+    nib.save(nib.Nifti1Image(values.T, np.eye(4)), path)
+    expected = medmlx.ensure_uint8_stack(values, hu_window=window)
+
+    _, actual = medmlx.load_image_stack(path, hu_window=window)
+
+    np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+def test_windowed_gzip_checks_late_voxels_and_short_reads(tmp_path: Path) -> None:
+    """The first block covers the window, but the last voxel is still required."""
+    path = tmp_path / "trailing.nii.gz"
+    values = np.zeros((5, 256, 257), dtype=np.float32)
+    values[0, 0, :2] = (-300.0, 600.0)
+    values[-1, -1, -1] = np.nan
+    nib.save(nib.Nifti1Image(values.T, np.eye(4)), path)
+    with pytest.raises(InvalidInputError, match="voxels must be finite"):
+        medmlx.load_image_stack(path, hu_window=(-200.0, 300.0))
+
+    path.write_bytes(gzip.compress(gzip.decompress(path.read_bytes())[:-1]))
+    with pytest.raises(InvalidInputError, match="Unreadable MedSAM2 NIfTI"):
+        medmlx.load_image_stack(path, hu_window=(-200.0, 300.0))
+
+
 def test_integer_stack_preserves_narrow_intensity_window() -> None:
     """Normalize the present voxels when a finite window clips just above zero."""
     values = np.array([[0, 1]], dtype=np.int16)
@@ -140,6 +232,28 @@ def test_integer_stack_preserves_narrow_intensity_window() -> None:
     stack = medmlx.ensure_uint8_stack(values, hu_window=(-1.0, upper))
 
     np.testing.assert_array_equal(stack, np.array([[[0, 255]]], dtype=np.uint8), strict=True)
+
+
+def test_float_stack_uses_one_scale_across_slices() -> None:
+    """Keep identical intensities equal when extrema lie in different slices."""
+    values = np.linspace(-300, 600, 5 * 512**2, dtype=np.float32).reshape(5, 512, 512)
+    values[:, 0, 0] = 1.25
+    values.flags.writeable = False
+    window = (-200.0, 300.0)
+    clipped = np.clip(values, *window)
+    expected = ((clipped + 200.0) / 500.0 * 255.0).astype(np.uint8)
+
+    actual = medmlx.ensure_uint8_stack(values, hu_window=window)
+
+    np.testing.assert_array_equal(actual, expected, strict=True)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_nonfinite_intensities_are_rejected_before_clipping(value: float) -> None:
+    """A finite CT window must not hide invalid input voxels."""
+    values = np.array([[0.0, value, 1.0]], dtype=np.float64)
+    with pytest.raises(InvalidInputError, match="finite"):
+        medmlx.ensure_uint8_stack(values, hu_window=(-200.0, 300.0))
 
 
 def test_preprocessing_matches_upstream_ct(reference: dict[str, HostArray]) -> None:

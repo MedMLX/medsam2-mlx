@@ -203,6 +203,7 @@ class RunnerPredictor[StateT](Protocol):
 class NiftiProxy(Protocol):
     slope: float
     inter: float
+    offset: int
 
     def get_unscaled(self) -> NumericArray:
         """Return stored voxel values before NIfTI slope and intercept."""
@@ -213,6 +214,9 @@ class NiftiProxy(Protocol):
 
 
 class NiftiHeader(Protocol):
+    def as_byteswapped(self) -> NiftiHeader:
+        """Return the same header in the opposite byte order."""
+        ...
     def set_slope_inter(self, slope: float | None, inter: float | None = None) -> None:
         """Set the NIfTI data scaling slope and intercept."""
         ...
@@ -261,9 +265,14 @@ class FileBasedImages(Protocol):
     ImageFileError: type[Exception]
 
 
+class SpatialImages(Protocol):
+    HeaderDataError: type[Exception]
+
+
 class NiftiRuntime(Protocol):
     Nifti1Image: NiftiConstructor
     filebasedimages: FileBasedImages
+    spatialimages: SpatialImages
 
     def load(self, filename: str | Path) -> NiftiImage:
         """Load a NIfTI image from the given path."""

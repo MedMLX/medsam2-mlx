@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import gzip
+import zlib
+from collections.abc import Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import cache
+from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -18,6 +23,7 @@ if TYPE_CHECKING:
     from mlx.core import array
     from PIL.Image import Image as PILImage
 
+_BLOCK_VOXELS = 1 << 18
 FRAME_SUFFIXES = (".jpg", ".jpeg")
 
 
@@ -38,6 +44,99 @@ def is_nifti(path: Path) -> bool:
     return path.name.endswith(".nii.gz") or path.suffix.lower() == ".nii"
 
 
+@contextmanager
+def _nifti_source(path: Path) -> Generator[NiftiImage]:
+    nib = nibabel_runtime()
+    try:
+        image = nib.load(path)
+        if image.get_data_dtype().kind == "V":
+            raise InvalidInputError(f"MedSAM2 NIfTI voxels must be real scalars: {path}")
+        yield image
+    except InvalidInputError:
+        raise
+    except (
+        OSError,
+        EOFError,
+        ValueError,
+        zlib.error,
+        nib.filebasedimages.ImageFileError,
+        nib.spatialimages.HeaderDataError,
+    ) as error:
+        raise InvalidInputError(f"Unreadable MedSAM2 NIfTI {path}: {error}") from error
+
+
+@contextmanager
+def _gzip_voxels(path: Path, offset: int) -> Generator[gzip.GzipFile]:
+    with gzip.open(path, "rb") as stream:
+        stream.seek(offset)
+        yield stream
+        # Reading exactly the voxel count can leave the gzip checksum unchecked.
+        while stream.read(1 << 16):
+            pass
+
+
+def _read_block(stream: gzip.GzipFile, raw: NumericArray) -> NumericArray:
+    # GzipFile.readinto can allocate a temporary the size of the entire request.
+    data = memoryview(raw.T).cast("B")
+    chunk_bytes = 1 << 20
+    for offset in range(0, len(data), chunk_bytes):
+        chunk = data[offset : offset + chunk_bytes]
+        if stream.readinto(chunk) != len(chunk):
+            raise EOFError("Incomplete NIfTI voxel data")
+    return raw
+
+
+def _windowed_stack(
+    path: Path, image: NiftiImage, window: tuple[float, float]
+) -> HostArray:
+    """Overlap decompression and scaling for unscaled CT."""
+    size = prod(image.shape)
+    dtype = image.get_data_dtype()
+    integer = dtype.kind in "iu"
+    table: HostArray | None = None
+    block_size = _BLOCK_VOXELS
+    output = np.empty(size, np.uint8)
+    pending: list[NumericArray] = []
+    low, high = np.inf, -np.inf
+    written = 0
+    with (
+        _gzip_voxels(path, image.dataobj.offset) as stream,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        def allocate(length: int) -> NumericArray:
+            return cast(NumericArray, np.empty(length, dtype=dtype))
+
+        read = pool.submit(_read_block, stream, allocate(min(size, block_size)))
+        for start in range(0, size, block_size):
+            block = read.result()
+            remaining = size - start - block.size
+            if remaining:
+                read = pool.submit(_read_block, stream, allocate(min(remaining, block_size)))
+            if not integer and not np.isfinite(block).all():
+                raise InvalidInputError(f"MedSAM2 NIfTI voxels must be finite: {path}")
+            pending.append(block)
+            # Until both window endpoints occur, a later slice can still change
+            # the global scale. Afterwards each new block can be written at once.
+            if (low, high) != window:
+                ends = np.clip(np.array([block.min(), block.max()], dtype=dtype), *window)
+                low, high = min(low, float(ends[0])), max(high, float(ends[1]))
+                if remaining and (low, high) != window:
+                    continue
+                if integer and high > low:
+                    table = _intensity_table(block.dtype, window, low, high)
+            for values in pending:
+                target = output[written : written + values.size]
+                if high <= low:
+                    target.fill(0)
+                elif table is not None:
+                    target[:] = table[values.view(np.dtype(f"u{dtype.itemsize}"))]
+                else:
+                    target[:] = _scale_to_uint8(np.clip(values, *window), low, high)
+                written += values.size
+            pending.clear()
+    return output.reshape(image.shape[::-1])
+
+
 def read_nifti(path: Path) -> tuple[NiftiImage, NumericArray]:
     """Load a NIfTI image with SimpleITK-compatible scaling for finite real voxels.
 
@@ -51,14 +150,19 @@ def read_nifti(path: Path) -> tuple[NiftiImage, NumericArray]:
         InvalidInputError: The file is unreadable or contains complex or non-finite voxels.
         MissingDependencyError: nibabel is not installed.
     """
-    nib = nibabel_runtime()
-    try:
-        image = nib.load(path)
-        proxy = image.dataobj
+    with _nifti_source(path) as image:
+        return image, _voxel_values(path, image)
+
+
+def _voxel_values(path: Path, image: NiftiImage) -> NumericArray:
+    proxy = image.dataobj
+    if path.suffix == ".gz" and all(image.shape):
+        raw = cast(NumericArray, np.empty(image.shape, dtype=image.get_data_dtype(), order="F"))
+        with _gzip_voxels(path, proxy.offset) as stream:
+            _read_block(stream, raw)
+    else:
         raw = np.asanyarray(proxy.get_unscaled())
-        slope, intercept = float(proxy.slope), float(proxy.inter)
-    except (OSError, EOFError, ValueError, nib.filebasedimages.ImageFileError) as error:
-        raise InvalidInputError(f"Unreadable MedSAM2 NIfTI {path}: {error}") from error
+    slope, intercept = float(proxy.slope), float(proxy.inter)
     if np.iscomplexobj(raw):
         raise InvalidInputError(f"MedSAM2 NIfTI voxels must be real: {path}")
     if raw.dtype.kind not in "iub" and not np.isfinite(raw).all():
@@ -66,14 +170,22 @@ def read_nifti(path: Path) -> tuple[NiftiImage, NumericArray]:
     if slope == 1.0 and intercept == 0.0:
         values = raw
     else:
-        float_type = np.float64 if raw.dtype == np.float64 else np.float32
+        float_type = np.float64 if raw.dtype.type is np.float64 else np.float32
+        source = raw.ravel(order="F")
+        scaled = np.empty(source.size, dtype=float_type)
+        # Preserve the reader's two casts, without two volume-sized intermediates.
         with np.errstate(over="ignore", invalid="ignore"):
-            values = (raw.astype(float_type).astype(np.float64) * slope + intercept).astype(
-                float_type
-            )
+            block_size = 1 << 20
+            for start in range(0, source.size, block_size):
+                section = slice(start, start + block_size)
+                block = source[section].astype(float_type, copy=False).astype(np.float64)
+                block *= slope
+                block += intercept
+                scaled[section] = block
+        values = scaled.reshape(raw.shape, order="F")
         if not np.isfinite(values).all():
             raise InvalidInputError(f"MedSAM2 NIfTI scaling produced non-finite voxels: {path}")
-    return image, values.T
+    return values.T
 
 
 def load_image_stack(
@@ -84,7 +196,19 @@ def load_image_stack(
         raise InvalidInputError(f"Missing MedSAM2 input: {path}")
     if not is_nifti(path):
         raise InvalidInputError(f"MedSAM2 input must be a NIfTI (.nii/.nii.gz) volume: {path}")
-    image, values = read_nifti(path)
+    with _nifti_source(path) as image:
+        dtype = image.get_data_dtype()
+        if (
+            hu_window is not None
+            and path.suffix == ".gz"
+            and len(image.shape) == 3
+            and prod(image.shape) > _BLOCK_VOXELS
+            and (dtype.kind == "f" or (dtype.kind in "iu" and dtype.itemsize <= 2))
+            and image.dataobj.slope == 1.0
+            and image.dataobj.inter == 0.0
+        ):
+            return image, _windowed_stack(path, image, hu_window)
+        values = _voxel_values(path, image)
     return image, ensure_uint8_stack(values, hu_window=hu_window)
 
 
@@ -178,16 +302,28 @@ def ensure_uint8_stack(
         raise InvalidInputError("MedSAM2 image stack must be nonempty")
     if np.iscomplexobj(stack):
         raise InvalidInputError("MedSAM2 image stack must contain real values")
-    if stack.dtype.kind in "iu" and stack.dtype.itemsize <= 2:
-        return _uint8_from_table(stack, hu_window)
-    if not np.isfinite(stack).all():
+    # Clipping is monotone, so the clipped extrema set one scale for the entire volume.
+    ends = np.array([np.min(stack), np.max(stack)], dtype=stack.dtype)
+    if not np.isfinite(ends).all():
         raise InvalidInputError("MedSAM2 image stack must contain only finite values")
     if hu_window is not None:
-        stack = np.clip(stack, *hu_window)
-    low, high = float(np.min(stack)), float(np.max(stack))
+        ends = np.clip(ends, *hu_window)
+    low, high = float(ends[0]), float(ends[1])
     if high <= low:
         return np.zeros(stack.shape, dtype=np.uint8)
-    return _scale_to_uint8(stack, low, high)
+    if stack.dtype.kind in "iu" and stack.dtype.itemsize <= 2:
+        table = _intensity_table(stack.dtype, hu_window, low, high)
+        return table[stack.view(np.dtype(f"u{stack.dtype.itemsize}"))]
+
+    # Limit temporary floating-point arrays to one million voxels or one large slice.
+    depth = max(1, (1 << 20) // (stack.shape[1] * stack.shape[2]))
+    result = np.empty(stack.shape, dtype=np.uint8)
+    for first in range(0, len(stack), depth):
+        section = stack[first : first + depth]
+        if hu_window is not None:
+            section = np.clip(section, *hu_window)
+        result[first : first + depth] = _scale_to_uint8(section, low, high)
+    return result
 
 
 def _scale_to_uint8(values: NumericArray, low: float, high: float) -> HostArray:
@@ -196,25 +332,27 @@ def _scale_to_uint8(values: NumericArray, low: float, high: float) -> HostArray:
     if not np.isfinite(span):
         raise InvalidInputError("MedSAM2 intensity range is too large to normalize")
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
-        normalized = (values - low) / span
+        normalized = values - low
+        normalized /= span
     if not np.isfinite(normalized).all():
         raise InvalidInputError("MedSAM2 intensity normalization overflowed")
-    return np.clip(normalized * 255.0, 0, 255).astype(np.uint8)
+    normalized *= 255.0
+    np.clip(normalized, 0, 255, out=normalized)
+    return normalized.astype(np.uint8)
 
 
-def _uint8_from_table(stack: NumericArray, hu_window: tuple[float, float] | None) -> HostArray:
-    """Scale an 8- or 16-bit integer stack via a lookup table matching float64 scaling."""
-    unsigned = np.dtype(f"u{stack.dtype.itemsize}")
-    ends = np.array([np.min(stack), np.max(stack)], dtype=stack.dtype)
-    if hu_window is not None:
-        ends = np.clip(ends, *hu_window)
-    low, high = float(ends[0]), float(ends[1])
-    if high <= low:
-        return np.zeros(stack.shape, dtype=np.uint8)
-    values = np.arange(1 << (8 * stack.dtype.itemsize), dtype=unsigned).view(stack.dtype)
+def _intensity_table(
+    dtype: np.dtype[np.number],
+    hu_window: tuple[float, float] | None,
+    low: float,
+    high: float,
+) -> HostArray:
+    """Index by the raw bits of an 8- or 16-bit integer, preserving float64 scaling."""
+    unsigned = np.dtype(f"u{dtype.itemsize}")
+    values = np.arange(1 << (8 * dtype.itemsize), dtype=unsigned).view(dtype)
     if hu_window is not None:
         values = np.clip(np.clip(values, *hu_window), low, high)
-    return _scale_to_uint8(values, low, high)[stack.view(unsigned)]
+    return _scale_to_uint8(values, low, high)
 
 
 @cache
