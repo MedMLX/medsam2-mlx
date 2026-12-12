@@ -90,6 +90,12 @@ MODEL = {
         "RECIST NPZ stacks or JPEG frame folders, with optional forward and/or "
         "reverse propagation."
     ),
+    "example_arguments": {
+        "image_path": "ct.nii.gz",
+        "output_dir": "medsam2_out",
+        "box_xyxy_pixels": [100, 120, 180, 200],
+        "frame_index": 50,
+    },
 }
 
 MASK_NAME = "mask.nii.gz"
@@ -662,7 +668,48 @@ def run(
     frame_cache_bytes: int | None = None,
     overwrite: bool = False,
 ) -> RunnerResult:
-    """Segment one or more prompted objects in a volume or frame stack, optionally propagated."""
+    """Segment one or more objects in a volume or frame stack.
+
+    For one object, supply a box, labeled points, both, or a seed mask.
+    Use prompts for multiple objects. On NIfTI input, x and y follow the
+    first two stored voxel axes and the frame index follows the third.
+
+    Args:
+        image_path: NIfTI volume or slice, RECIST .npz stack or JPEG frame folder.
+        weights_path: Model folder. Omit to download the CT lesion checkpoint.
+        checkpoint: File name within the model folder. A nondefault checkpoint
+            requires weights_path.
+        output_dir: Directory for mask.nii.gz and, for a single frame, preview.png.
+        box_xyxy_pixels: [x_min, y_min, x_max, y_max] in pixels on the prompt frame.
+            May be combined with labeled points.
+        points_xy_pixels: List of [x, y] pixel coordinates on the prompt frame.
+            Supply one point label per coordinate pair.
+        point_labels: One integer per point, 1 for foreground or 0 for background.
+        prompt_mask_path: Binary NIfTI seed mask matching the input shape and
+            affine. Use alone on the selected frame, without a box or points.
+        frame_index: Zero-based frame or slice index for the prompt.
+        obj_id: Integer label for the object in the output mask, from 1 to 65535.
+        prompts: Nonempty list of objects with unique obj_id values. Each entry
+            takes its own frame_index (default 0) and box, points or mask using
+            the argument names above. Entries also accept clear_old_points and
+            normalize_coords, both true by default. Boxes require clear_old_points.
+            Omit the single-object arguments, including frame_index and obj_id.
+        hu_window: [lower, upper] limits in Hounsfield units for clipping NIfTI
+            input before scaling to 8 bits.
+        propagation: "none" segments only the prompted frames. Choose "forward",
+            "reverse" or "both" to track objects from one shared prompt frame.
+        slice_range: Inclusive zero-based [start, end] limits for tracking.
+            The range must contain every prompt frame.
+        stop_after_empty: Stop each direction after this many consecutive empty
+            frames. Use a positive integer or None to disable early stopping.
+        apply_postprocessing: Enable the stability fallback, binarized click
+            memory and hole filling.
+        frame_batch_size: Maximum number of consecutive frames to encode together.
+            Must be positive. Memory and cache limits can reduce the batch size.
+        frame_cache_bytes: Nonnegative byte limit for cached frame features.
+            Zero recomputes features on demand.
+        overwrite: Allow replacement of existing outputs.
+    """
     frame_batch_size = _require_int("frame_batch_size", frame_batch_size)
     if frame_batch_size < 1:
         raise InvalidInputError("frame_batch_size must be a positive integer")
