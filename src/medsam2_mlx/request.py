@@ -87,15 +87,16 @@ class MedSAM2RuntimeConfig:
 
     ``checkpoint`` is a MedSAM2 ``.safetensors`` file.
     ``apply_postprocessing`` enables upstream's dynamic multimask fallback, binarized
-    click masks in memory, and filling of holes up to 8 pixels. The two offload flags
-    keep the frame stack and the per-frame masks/memories in host memory instead of on
-    the device; computation still runs on Metal. ``frame_batch_size`` controls how many
+    click masks in memory, and filling of holes up to 8 pixels.
+    ``offload_state_to_cpu`` is read only by ``medmlx.create_session``, which keeps the
+    per-frame masks and memories in host memory; ``run`` uses the default (False), and
+    ``build_predictor`` ignores it (pass it to ``init_state`` instead). Computation
+    still runs on Metal. ``frame_batch_size`` controls how many
     independent frames can share an encoder call during propagation.
     """
 
     checkpoint: Path | None = None
     apply_postprocessing: bool = True
-    offload_video_to_cpu: bool = False
     offload_state_to_cpu: bool = False
     frame_batch_size: int = 1
     frame_cache_bytes: int | None = None

@@ -14,6 +14,13 @@ if TYPE_CHECKING:
 from collections.abc import Sequence
 from typing import cast
 
+from medmlx_core.attention_windows import (
+    window_partition as window_partition,
+)
+from medmlx_core.attention_windows import (
+    window_unpartition as window_unpartition,
+)
+
 from medsam2_mlx._ops import (
     MLP,
     Conv2d,
@@ -33,31 +40,6 @@ def _max_pool2x2(x: array) -> array:
     b, h, w, c = x.shape
     x = x[:, : h // 2 * 2, : w // 2 * 2]
     return mx.max(mx.reshape(x, (b, h // 2, 2, w // 2, 2, c)), axis=(2, 4))
-
-
-def window_partition(x: array, window_size: int) -> tuple[array, tuple[int, int]]:
-    """Zero-pad (B, H, W, C) to whole windows and split into (B * nW, ws, ws, C)."""
-    b, h, w, c = x.shape
-    pad_h = (window_size - h % window_size) % window_size
-    pad_w = (window_size - w % window_size) % window_size
-    if pad_h or pad_w:
-        x = mx.pad(x, [(0, 0), (0, pad_h), (0, pad_w), (0, 0)])
-    hp, wp = h + pad_h, w + pad_w
-    x = mx.reshape(x, (b, hp // window_size, window_size, wp // window_size, window_size, c))
-    windows = mx.reshape(mx.transpose(x, (0, 1, 3, 2, 4, 5)), (-1, window_size, window_size, c))
-    return windows, (hp, wp)
-
-
-def window_unpartition(
-    windows: array, window_size: int, pad_hw: tuple[int, int], hw: tuple[int, int]
-) -> array:
-    """Inverse of ``window_partition``: merge windows and crop the padding back to ``hw``."""
-    hp, wp = pad_hw
-    h, w = hw
-    b = windows.shape[0] // (hp * wp // window_size // window_size)
-    x = mx.reshape(windows, (b, hp // window_size, wp // window_size, window_size, window_size, -1))
-    x = mx.reshape(mx.transpose(x, (0, 1, 3, 2, 4, 5)), (b, hp, wp, -1))
-    return x[:, :h, :w, :] if hp > h or wp > w else x
 
 
 class MultiScaleAttention(nn.Module):

@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.outputs import validate_outputs
+from medmlx_core.testing import assert_provider_outputs
 from PIL import Image
 
 from medsam2_mlx import medmlx
@@ -89,16 +90,18 @@ def _check_outputs(
 ) -> None:
     """Compare the written label volume and overlay with the recorded upstream case."""
     outputs = result["outputs"]
-    assert set(outputs) == ({"mask", "preview"} if expected["masks"].shape[0] == 1 else {"mask"})
+    roles = {"mask", "preview"} if expected["masks"].shape[0] == 1 else {"mask"}
     for path in outputs.values():
         assert Path(path).parent == output_dir.resolve()
-    _, artifacts = validate_outputs(cast("dict[str, object]", result))
-    mask_artifact = artifacts["mask"]
-    assert mask_artifact["kind"] == "label_map"
-    assert mask_artifact["coordinate_space"] == "image_physical"
-    assert mask_artifact.get("grid_of") == "image_path"
-    assert mask_artifact.get("labels") == [
-        {"value": value, "name": f"object {value}"} for value in result["details"]["object_ids"]
+    # The shared NIfTI mask fixture requires 3D. Compare both slices and volumes
+    # to their original grids and recorded labels below.
+    _, artifacts = assert_provider_outputs(result, roles=roles)
+    assert artifacts["mask"]["kind"] == "label_map"
+    assert artifacts["mask"]["coordinate_space"] == "image_physical"
+    assert artifacts["mask"].get("grid_of") == "image_path"
+    object_ids = result["details"]["object_ids"]
+    assert artifacts["mask"].get("labels") == [
+        {"value": value, "name": f"object {value}"} for value in object_ids
     ]
     assert ("preview" in artifacts) == ("preview" in outputs)
     source = nib.load(volume)
@@ -108,8 +111,7 @@ def _check_outputs(
     assert labels.get_data_dtype() == np.uint16
     data = np.asanyarray(labels.dataobj)
     assert data.dtype == np.uint16
-    if len(source.shape) == 2:
-        assert np.isin(data, [0, *result["details"]["object_ids"]]).all()
+    assert np.isin(data, [0, *object_ids]).all()
     # The upstream label volume is in SimpleITK (z, y, x) order.
     assert np.array_equal(data.T.reshape(expected["masks"].shape), expected["masks"])
     # The CT example's mask overlay; point prompts also draw markers, so skip those.

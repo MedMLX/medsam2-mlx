@@ -1,8 +1,8 @@
 <div align="center">
 
-# medsam2-mlx
+# MedSAM2
 
-Segment lesions or organs from a box, point or mask prompt, then track them through a volume with MedSAM2.
+Mark a lesion or organ with a box, point or mask and track it through a scan.
 
 [![PyPI](https://img.shields.io/pypi/v/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
@@ -10,11 +10,13 @@ Segment lesions or organs from a box, point or mask prompt, then track them thro
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.5.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx)
-[![MedMLX](https://img.shields.io/badge/MedMLX-runtime-A51C30)](https://github.com/MedMLX/medmlx)
+[![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
 
-<img src="https://raw.githubusercontent.com/MedMLX/medsam2-mlx/main/docs/showcase.png" alt="A lung nodule mask from one box prompt, propagated 5 mm above and below the prompted slice" width="100%">
+<a href="https://medmlx.org/models/medsam2-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medsam2-mlx/main/docs/showcase.png" alt="A lung nodule mask from one box prompt, propagated 5 mm above and below the prompted slice" width="100%"></a>
 
 <sub>One box prompt on a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0, propagated through the nodule.</sub>
+
+[Model guide](https://medmlx.org/models/medsam2-mlx/) · [Weights](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx) · [Original model](https://github.com/bowang-lab/MedSAM2)
 
 </div>
 
@@ -95,20 +97,22 @@ four MedSAM2 checkpoints; pass that folder as `weights_path` and the file name a
 | `.npz` | Follows the upstream RECIST script: `imgs` in `[0, 256)` is rounded and clipped to uint8, never min-max scaled, with an optional `spacing` |
 | Frame folder | Follows the upstream demo's video path; frames are read as grayscale, so color frames differ from upstream |
 
-`.npz` stacks and frame folders have no NIfTI grid, so `hu_window` and `prompt_mask_path` are rejected for them.
-
 **Outputs**
 
 - `mask.nii.gz` (role `mask`): uint16 labels with the input's shape, affine and header,
   plus `preview.png` (role `preview`) for single-slice inputs.
-- Where objects overlap, the later object wins. Masks are not reduced to their largest
-  3D connected component, which upstream's CT script does for each lesion.
 - `run` returns `{"outputs": {...}, "artifacts": {...}, "details": {...}}`. `artifacts` marks
   the mask as a label map (one `object <obj_id>` label per prompted object) on the input's
   grid for NIfTI input, or in pixel space for `.npz` and frame-folder input; run metadata is
   in `details`.
 - Invalid inputs raise `InvalidInputError`; missing or mismatched weights raise
   `AssetNotReadyError`; inference failures raise `ModelExecutionError`.
+
+### Limits
+
+- `.npz` stacks and frame folders have no NIfTI grid, so `hu_window` and `prompt_mask_path` are rejected for them.
+- Where objects overlap, the later object wins. Masks are not reduced to their largest
+  3D connected component, which upstream's CT script does for each lesion.
 
 ### Python API
 
