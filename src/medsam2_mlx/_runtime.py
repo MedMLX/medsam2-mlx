@@ -48,7 +48,7 @@ def _admit_mlx() -> MlxRuntime:
             hint=_METAL_HINT,
         )
     try:
-        mx = cast(MlxRuntime, _import_mlx())
+        mx = _import_mlx()
     except MissingDependencyError as error:
         raise MissingDependencyError(str(error), extra="mlx", hint=_METAL_HINT) from error
     if not mx.metal.is_available():
