@@ -36,7 +36,7 @@ source .venv/bin/activate
 uv pip install "medsam2-mlx>=0.5.1"
 ```
 
-The `frame_cache_bytes` and `frame_batch_size` options require the [development version](https://github.com/MedMLX/medsam2-mlx/tree/dev).
+`frame_cache_bytes`, `frame_batch_size` and `precision` configure the frame cache, the encoder batch and the arithmetic precision in `MedSAM2RuntimeConfig`.
 
 ## Run
 

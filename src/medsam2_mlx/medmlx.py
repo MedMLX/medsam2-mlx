@@ -23,6 +23,7 @@ from medmlx_core.errors import (
 )
 from medmlx_core.files import PathLike, output_targets, publish
 from medmlx_core.outputs import Artifact, artifact
+from medmlx_core.prompts import medsam2_prompt_payload
 from medmlx_core.volumes import save_nifti
 from medmlx_core.weights import weights_file, weights_revision
 from nibabel.nifti2 import Nifti2Image
@@ -52,7 +53,7 @@ from medsam2_mlx._types import (
     SessionState,
 )
 from medsam2_mlx.precision import Precision, parse_precision, prepare_runtime
-from medsam2_mlx.request import MedSAM2Prompt, MedSAM2RuntimeConfig, medsam2_prompt_payload
+from medsam2_mlx.request import MedSAM2Prompt, MedSAM2RuntimeConfig
 
 if TYPE_CHECKING:
     from medsam2_mlx.sam2_base import MedSAM2Model
