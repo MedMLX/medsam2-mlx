@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal, cast
 
 import numpy as np
+from medmlx_core.declarations import ModelDeclaration
 from medmlx_core.errors import (
     AssetNotReadyError,
     InvalidInputError,
@@ -78,7 +79,7 @@ __all__ = [
     "validate_slice_range",
 ]
 
-MODEL = {
+MODEL: ModelDeclaration = {
     "id": "medsam2",
     "label": "MedSAM2",
     "task": "segmentation",
