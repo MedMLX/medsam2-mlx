@@ -8,13 +8,14 @@ from typing import TYPE_CHECKING, Literal, Protocol, cast, overload
 
 if TYPE_CHECKING:
     from mlx.core import array
+
+    from medsam2_mlx.sam2_base import MedSAM2Model
 import numpy as np
-from medmlx_core.errors import AssetNotReadyError
+from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.typing import ArrayInput
 
 from medsam2_mlx._frame_cache import FrameFeatureCache
 from medsam2_mlx._inputs import PreparedStack
-from medsam2_mlx._ops import positive_fp32_mask
 from medsam2_mlx._runtime import as_mx, import_mlx
 from medsam2_mlx._storage import native_memory
 from medsam2_mlx._types import (
@@ -29,8 +30,8 @@ from medsam2_mlx._types import (
     Tensor,
 )
 from medsam2_mlx.mlx_weights import load_network
+from medsam2_mlx.precision import parse_precision, prepare_runtime
 from medsam2_mlx.request import MedSAM2RuntimeConfig
-from medsam2_mlx.sam2_base import MedSAM2Model
 from medsam2_mlx.video_predictor import SAM2VideoPredictor
 
 __all__ = ["MedSAM2MLXPredictor", "PreparedVideoFrames", "build_predictor"]
@@ -336,7 +337,11 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         """Convert resized logits into the caller-requested output tensor on Metal."""
         mx = import_mlx()
         masks = masks.astype(mx.float32)
-        return positive_fp32_mask(masks) if self._binary_output else masks
+        if not self._binary_output:
+            return masks
+        from medsam2_mlx._ops import positive_fp32_mask
+
+        return positive_fp32_mask(masks)
 
     def _host(self, masks: Tensor) -> FloatArray | BoolArray:
         """Export original-size logits as FP32, or Boolean masks for the file runner.
@@ -348,6 +353,8 @@ class MedSAM2MLXPredictor(SAM2VideoPredictor):
         tensor = as_mx(masks)
         if self._binary_output:
             if tensor.dtype != mx.bool_:
+                from medsam2_mlx._ops import positive_fp32_mask
+
                 tensor = positive_fp32_mask(tensor.astype(mx.float32))
         else:
             tensor = tensor.astype(mx.float32)
@@ -480,6 +487,8 @@ def build_predictor(
         AssetNotReadyError: No weights, checkpoint or model was supplied.
         InvalidInputError: The weights do not match the graph (from ``load_network``).
     """
+    parsed = parse_precision(runtime.precision)
+    prepare_runtime(parsed)
     if model is None:
         checkpoint = runtime.checkpoint if weights is None else weights
         if checkpoint is None:
@@ -491,6 +500,12 @@ def build_predictor(
         model = load_network(
             checkpoint,
             apply_postprocessing=runtime.apply_postprocessing,
+            precision=parsed,
+        )
+    elif model.precision != parsed:
+        raise InvalidInputError(
+            f"MedSAM2 model precision {model.precision!r} does not match "
+            f"runtime precision {parsed!r}"
         )
     return MedSAM2MLXPredictor(
         model,

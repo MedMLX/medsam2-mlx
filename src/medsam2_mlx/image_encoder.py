@@ -6,13 +6,12 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import weakref
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from mlx.core import array
-
-from collections.abc import Sequence
-from typing import cast
 
 from medmlx_core.attention_windows import (
     window_partition as window_partition,
@@ -33,6 +32,15 @@ from medsam2_mlx._ops import (
 from medsam2_mlx._runtime import mx, nn
 from medsam2_mlx._types import ImageFeatures
 from medsam2_mlx.config import HieraConfig, ImageEncoderConfig
+from medsam2_mlx.precision import (
+    Precision,
+    cast_visual_input,
+    convert_conv2d_precision,
+    convert_linear_precision,
+    parse_precision,
+    sdpa_fp32_softmax,
+    weight_fingerprint,
+)
 
 
 def _max_pool2x2(x: array) -> array:
@@ -63,7 +71,7 @@ class MultiScaleAttention(nn.Module):
             h, w = q.shape[1:3]
             q = mx.reshape(q, (b, h * w, self.num_heads, -1))
         scale = q.shape[-1] ** -0.5
-        out = mx.fast.scaled_dot_product_attention(
+        out = sdpa_fp32_softmax(
             mx.transpose(q, (0, 2, 1, 3)),
             mx.transpose(k, (0, 2, 1, 3)),
             mx.transpose(v, (0, 2, 1, 3)),
@@ -109,6 +117,16 @@ class MultiScaleBlock(nn.Module):
         self.mlp = MLP(dim_out, int(dim_out * mlp_ratio), dim_out, 2, activation=gelu)
         if dim != dim_out:
             self.proj = nn.Linear(dim, dim_out)
+
+    def apply_precision(self, precision: Precision) -> None:
+        """Apply ``precision`` to attention and MLP linears while keeping norms in FP32."""
+        self.attn.qkv = convert_linear_precision(self.attn.qkv, precision)
+        self.attn.proj = convert_linear_precision(self.attn.proj, precision)
+        self.mlp.layers = [
+            convert_linear_precision(layer, precision) for layer in self.mlp.layers
+        ]
+        if self.dim != self.dim_out:
+            self.proj = convert_linear_precision(self.proj, precision)
 
     def __call__(self, x: array) -> array:
         """Run Hiera attention and MLP residuals with validated pooling geometry."""
@@ -205,6 +223,12 @@ class Hiera(nn.Module):
             embed_dim = dim_out
         self.channel_list = [self.blocks[i].dim_out for i in self.stage_ends[::-1]]
 
+    def apply_precision(self, precision: Precision) -> None:
+        """Apply ``precision`` to patch embedding and block linears; keep pos embeds/norms FP32."""
+        convert_conv2d_precision(self.patch_embed.proj, precision)
+        for block in self.blocks:
+            block.apply_precision(precision)
+
     def _get_pos_embed(self, hw: tuple[int, int]) -> array:
         """Add a resized background embedding and a tiled window embedding.
 
@@ -283,9 +307,14 @@ class ImageEncoder(nn.Module):
     contributes through top-down fusion but is dropped (``scalp``).
     """
 
-    def __init__(self, config: ImageEncoderConfig) -> None:
+    _compiled: tuple[tuple[int, ...], Callable[[array], ImageFeatures]] | None
+
+    def __init__(
+        self, config: ImageEncoderConfig, *, precision: Precision = "source-fp32"
+    ) -> None:
         """Construct compatible Hiera trunk and FPN neck modules."""
         super().__init__()
+        self.precision: Precision = parse_precision(precision)
         self.trunk = Hiera(config.hiera)
         self.neck = FpnNeck(
             config.d_model, config.backbone_channel_list, config.fpn_top_down_levels
@@ -293,10 +322,46 @@ class ImageEncoder(nn.Module):
         self.scalp = config.scalp
         if self.trunk.channel_list != self.neck.backbone_channel_list:
             raise ValueError("Hiera channels do not match the FPN neck")
+        object.__setattr__(self, "_compiled", None)
+        self.trunk.apply_precision(self.precision)
 
-    def __call__(self, sample: array) -> ImageFeatures:
-        """Encode an image and return the selected FPN levels and positions."""
-        features, pos = self.neck(self.trunk(sample))
+    def apply_precision(self, precision: Precision) -> None:
+        """Apply ``precision`` to eligible trunk layers and drop stale compiled traces."""
+        parsed = parse_precision(precision)
+        self.precision = parsed
+        self.trunk.apply_precision(parsed)
+        self.invalidate_compiled()
+
+    def invalidate_compiled(self) -> None:
+        """Drop any cached compiled forward graph."""
+        object.__setattr__(self, "_compiled", None)
+
+    def _forward_eager(self, sample: array) -> ImageFeatures:
+        """Run the trunk and FP32 FPN neck eagerly for one image batch."""
+        x = cast_visual_input(sample, self.precision, mx=mx)
+        features, pos = self.neck(self.trunk(x))
         if self.scalp > 0:
             features, pos = features[: -self.scalp], pos[: -self.scalp]
         return {"vision_features": features[-1], "vision_pos_enc": pos, "backbone_fpn": features}
+
+    def _compiled_forward(self) -> Callable[[array], ImageFeatures]:
+        """Return a cycle-free compiled encoder forward keyed to current parameter identities."""
+        fingerprint = weight_fingerprint(self)
+        cached = self._compiled
+        if cached is not None and cached[0] == fingerprint:
+            return cached[1]
+        self_ref = weakref.ref(self)
+
+        def _step(sample: array) -> ImageFeatures:
+            encoder = self_ref()
+            if encoder is None:
+                raise RuntimeError("Compiled ImageEncoder was garbage-collected")
+            return encoder._forward_eager(sample)
+
+        compiled = mx.compile(_step)
+        object.__setattr__(self, "_compiled", (fingerprint, compiled))
+        return compiled
+
+    def __call__(self, sample: array) -> ImageFeatures:
+        """Encode an image and return the selected FPN levels and positions."""
+        return self._compiled_forward()(sample)

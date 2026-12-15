@@ -46,8 +46,10 @@ def positive_fp32_mask(logits: array) -> array:
 
 
 def gelu(x: array) -> array:
-    """Exact (erf) GELU, as ``torch.nn.GELU()``."""
-    return nn.gelu(x)
+    """Exact (erf) GELU in FP32, matching ``torch.nn.GELU()``."""
+    if x.dtype == mx.float32:
+        return nn.gelu(x)
+    return nn.gelu(x.astype(mx.float32)).astype(x.dtype)
 
 
 def relu(x: array) -> array:
@@ -79,8 +81,15 @@ class Conv2d(nn.Module):
         self.groups = groups
         self._nhwc_cache: tuple[array, array] | None = None
 
+    def invalidate_cache(self) -> None:
+        """Drop any cached NHWC weight transpose."""
+        self._nhwc_cache = None
+
     def nhwc(self, x: array) -> array:
         """Apply to an NHWC input and return NHWC."""
+        weight_dtype = self.weight.dtype
+        if x.dtype != weight_dtype:
+            x = x.astype(weight_dtype)
         if (self.weight.shape[2:] == (1, 1) and self.groups == 1
                 and self.stride == 1 and self.padding == 0):
             weight = mx.reshape(self.weight, (self.weight.shape[0], -1))
@@ -142,7 +151,9 @@ class LayerNorm2d(nn.Module):
         self.eps = eps
 
     def __call__(self, x: array) -> array:
-        """Normalize across channels independently at every NCHW pixel."""
+        """Normalize across channels independently at every NCHW pixel in FP32."""
+        if x.dtype != mx.float32:
+            x = x.astype(mx.float32)
         u = mx.mean(x, axis=1, keepdims=True)
         s = mx.mean(mx.square(x - u), axis=1, keepdims=True)
         x = (x - u) / mx.sqrt(s + self.eps)
@@ -160,7 +171,9 @@ class LayerNorm(nn.Module):
         self.eps = eps
 
     def __call__(self, x: array) -> array:
-        """Apply MLX layer normalization over the last axis."""
+        """Apply MLX layer normalization over the last axis in FP32."""
+        if x.dtype != mx.float32:
+            x = x.astype(mx.float32)
         return mx.fast.layer_norm(x, self.weight, self.bias, self.eps)
 
 

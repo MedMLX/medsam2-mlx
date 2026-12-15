@@ -114,3 +114,6 @@ class Sam2Config:
 
 SAM2_1_HIERA_T512 = Sam2Config()
 """The configuration of every MedSAM2 checkpoint built on ``sam2.1_hiera_t512.yaml``."""
+
+# Mask logit given to an object the model scores as absent (upstream's NO_OBJ_SCORE).
+NO_OBJ_SCORE = -1024.0

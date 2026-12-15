@@ -6,6 +6,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 from medsam2_mlx.medmlx import load_model, run
+from medsam2_mlx.precision import PRECISIONS, Precision
 from medsam2_mlx.request import (
     MedSAM2Prompt,
     MedSAM2RuntimeConfig,
@@ -19,8 +20,10 @@ if TYPE_CHECKING:
 __version__ = "0.5.1"
 
 __all__ = [
+    "PRECISIONS",
     "MedSAM2Prompt",
     "MedSAM2RuntimeConfig",
+    "Precision",
     "PreparedVideoFrames",
     "build_predictor",
     "create_model",

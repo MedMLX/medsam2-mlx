@@ -58,7 +58,7 @@ four MedSAM2 checkpoints; pass that folder as `weights_path` and the file name a
 `checkpoint`.
 
 To segment several images with one loaded network, use `load_model`. It takes
-`weights_path`, `checkpoint` and `apply_postprocessing`; each `model.run` call takes
+`weights_path`, `checkpoint`, `apply_postprocessing` and `precision`; each `model.run` call takes
 the other arguments of `run`:
 
 ```python
@@ -92,6 +92,7 @@ with load_model() as model:
 | `frame_batch_size` | Maximum consecutive slices to encode together ahead of propagation. Defaults to `1`. Available MLX memory and the frame-cache budget can reduce the batch. Larger batches can change FP32 rounding. |
 | `stop_after_empty` | `8` by default: stop each propagation direction after that many consecutive slices with no foreground; `None` tracks the whole volume as upstream does |
 | `apply_postprocessing` | `True` by default: upstream stability fallback, binarized click memory and hole filling |
+| `precision` | `"source-fp32"` (default), `"tf32"` or `"fast-bf16"` |
 | `overwrite` | `False` by default; existing outputs are replaced only when `True` |
 
 **Prompts**

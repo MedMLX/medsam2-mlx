@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from mlx.core import array
 
     from medsam2_mlx.mlx_predictor import PreparedVideoFrames
+    from medsam2_mlx.sam2_base import MedSAM2Model
 
 import warnings
 from collections import OrderedDict
@@ -27,8 +28,7 @@ from typing import Literal, cast, overload
 import numpy as np
 from medmlx_core.typing import ArrayInput
 
-from medsam2_mlx._ops import fill_small_holes_fp32, interpolate_bilinear
-from medsam2_mlx._runtime import as_mx, mx
+from medsam2_mlx._runtime import as_mx, import_mlx
 from medsam2_mlx._storage import native_memory
 from medsam2_mlx._types import (
     ConsolidatedOutput,
@@ -43,13 +43,14 @@ from medsam2_mlx._types import (
     Tensor,
     VideoResolutionOutput,
 )
-from medsam2_mlx.sam2_base import NO_OBJ_SCORE, MedSAM2Model
+from medsam2_mlx.config import NO_OBJ_SCORE
 
 
 def concat_points(old: PointInputs | None, points: array, labels: array) -> PointInputs:
     """Append new prompt points (B, N, 2) and labels (B, N) after the earlier ones, if any."""
     if old is None:
         return {"point_coords": points, "point_labels": labels}
+    mx = import_mlx()
     return {
         "point_coords": mx.concatenate([as_mx(old["point_coords"]), points], axis=1),
         "point_labels": mx.concatenate([as_mx(old["point_labels"]), labels], axis=1),
@@ -103,6 +104,7 @@ class SAM2VideoPredictor:
 
     def _frame(self, inference_state: SessionState, frame_idx: int) -> array:
         """Load a frame as a batched FP32 MLX array."""
+        mx = import_mlx()
         return mx.array(inference_state["images"][frame_idx]).astype(mx.float32)[None]
 
     # --- session --------------------------------------------------------------------
@@ -258,6 +260,7 @@ class SAM2VideoPredictor:
             box_labels = np.array([[2, 3]], dtype=np.int32)
             points_np = np.concatenate([box_coords, points_np], axis=1)
             labels_np = np.concatenate([box_labels, labels_np], axis=1)
+        mx = import_mlx()
         points_mx = mx.array(points_np)
         if normalize_coords:
             size = mx.array(
@@ -300,8 +303,11 @@ class SAM2VideoPredictor:
         mask_np = np.asarray(mask).astype(bool)
         if mask_np.ndim != 2:
             raise ValueError("MedSAM2 mask prompt must be two dimensional")
+        mx = import_mlx()
         mask_inputs = mx.array(mask_np.astype(np.float32))[None, None]
         if mask_np.shape != (self.image_size, self.image_size):
+            from medsam2_mlx._ops import interpolate_bilinear
+
             mask_inputs = interpolate_bilinear(
                 mask_inputs, (self.image_size, self.image_size), antialias=True
             )
@@ -340,7 +346,7 @@ class SAM2VideoPredictor:
             if prev_out is not None and cast(Tensor | None, prev_out["pred_masks"]) is not None:
                 # Refining a frame feeds its previous logits back as a mask prompt, clipped
                 # to [-32, 32] as upstream does.
-                prev_sam_mask_logits = mx.clip(as_mx(prev_out["pred_masks"]), -32.0, 32.0)
+                prev_sam_mask_logits = import_mlx().clip(as_mx(prev_out["pred_masks"]), -32.0, 32.0)
         current_out, pred_masks = self._run_single_frame_inference(
             inference_state,
             obj_output_dict,
@@ -381,6 +387,8 @@ class SAM2VideoPredictor:
         self, inference_state: SessionState, any_res_masks: Tensor
     ) -> array:
         """Resize mask logits to the original video frame dimensions."""
+        from medsam2_mlx._ops import interpolate_bilinear
+
         size = (inference_state["video_height"], inference_state["video_width"])
         return interpolate_bilinear(as_mx(any_res_masks), size)
 
@@ -439,6 +447,9 @@ class SAM2VideoPredictor:
         pointers: list[array] = []
         scores: list[array] = []
         empty_mask_ptr = None
+        mx = import_mlx()
+        from medsam2_mlx._ops import interpolate_bilinear
+
         for obj_idx in range(batch_size):
             out = inference_state["temp_output_dict_per_obj"][obj_idx][storage_key].get(frame_idx)
             obj_output_dict = inference_state["output_dict_per_obj"][obj_idx]
@@ -491,6 +502,7 @@ class SAM2VideoPredictor:
 
     def _get_empty_mask_ptr(self, inference_state: SessionState, frame_idx: int) -> array:
         """Compute the object pointer produced by an empty frame mask."""
+        mx = import_mlx()
         mask_inputs = mx.zeros((1, 1, self.image_size, self.image_size), dtype=mx.float32)
         backbone = self._get_image_feature(inference_state, frame_idx, 1)
         current = self.model.track_step(
@@ -832,6 +844,7 @@ class SAM2VideoPredictor:
     @staticmethod
     def _expand_image_feature(backbone: ImageFeatures, batch_size: int) -> ImageFeatures:
         """Broadcast one encoded frame to the objects being tracked."""
+        mx = import_mlx()
         return {
             "vision_features": mx.broadcast_to(
                 backbone["vision_features"], (batch_size, *backbone["vision_features"].shape[1:])
@@ -846,6 +859,8 @@ class SAM2VideoPredictor:
 
     def _fill_holes(self, pred_masks: array) -> array:
         """Fill configured small holes in mask logits on Metal."""
+        from medsam2_mlx._ops import fill_small_holes_fp32
+
         return fill_small_holes_fp32(pred_masks, self.fill_hole_area)
 
     def _run_single_frame_inference(
@@ -880,7 +895,7 @@ class SAM2VideoPredictor:
         maskmem_features = current["maskmem_features"]
         if maskmem_features is not None:
             # Upstream stores spatial memory in BF16, also for FP32 inference.
-            maskmem_features = maskmem_features.astype(mx.bfloat16)
+            maskmem_features = maskmem_features.astype(import_mlx().bfloat16)
         stored_memory = (
             None
             if maskmem_features is None
@@ -914,7 +929,9 @@ class SAM2VideoPredictor:
         features, position = self.model.encode_new_memory(
             backbone["backbone_fpn"][-1], high_res_masks, object_score_logits, is_mask_from_pts
         )
-        stored_features = self._store_memory(inference_state, features.astype(mx.bfloat16))
+        stored_features = self._store_memory(
+            inference_state, features.astype(import_mlx().bfloat16)
+        )
         return stored_features, self._get_maskmem_pos_enc(inference_state, position)
 
     def _get_maskmem_pos_enc(
@@ -931,7 +948,7 @@ class SAM2VideoPredictor:
         if "maskmem_pos_enc" not in constants:
             constants["maskmem_pos_enc"] = self._store_tensor(inference_state, position[0:1])
         cached = as_mx(constants["maskmem_pos_enc"])
-        return mx.broadcast_to(cached, (position.shape[0], *cached.shape[1:]))
+        return import_mlx().broadcast_to(cached, (position.shape[0], *cached.shape[1:]))
 
     def remove_object(
         self,
@@ -984,7 +1001,7 @@ class SAM2VideoPredictor:
         map_keys(inference_state["mask_inputs_per_obj"])
         map_keys(inference_state["output_dict_per_obj"])
         map_keys(inference_state["temp_output_dict_per_obj"])
-        keep = mx.array(remain)
+        keep = import_mlx().array(remain)
         for storage_key in ("cond_frame_outputs", "non_cond_frame_outputs"):
             for frame_idx, out in inference_state["output_dict"][storage_key].items():
                 features = out["maskmem_features"]

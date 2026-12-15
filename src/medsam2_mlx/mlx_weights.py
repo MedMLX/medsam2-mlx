@@ -11,15 +11,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 from medmlx_core.errors import InvalidInputError
 from medmlx_core.typing import ArrayInput
 
-from medsam2_mlx._runtime import import_mlx
 from medsam2_mlx.config import SAM2_1_HIERA_T512, Sam2Config
-from medsam2_mlx.mlx_model import create_model
-from medsam2_mlx.sam2_base import MedSAM2Model
+from medsam2_mlx.precision import Precision, parse_precision, prepare_runtime
+
+if TYPE_CHECKING:
+    from medsam2_mlx.sam2_base import MedSAM2Model
 
 __all__ = ["load_network"]
 
@@ -51,22 +52,31 @@ def load_network(
     *,
     apply_postprocessing: bool = True,
     config: Sam2Config = SAM2_1_HIERA_T512,
+    precision: Precision = "source-fp32",
 ) -> MedSAM2Model:
     """Load FP32 MLX weights from a converted checkpoint path or a converted state dict.
 
     A path is read as safetensors. The names must be
     exactly the graph's parameter names with matching shapes, and every value must be
-    FP32 and finite.
+    FP32 and finite. When ``precision`` is ``"fast-bf16"``, eligible image-encoder trunk
+    and memory-attention linear/convolution layers are cast to bfloat16 after loading
+    while norms, RoPE, softmax, mask decoder logits, and postprocessing stay in FP32.
 
     Raises:
-        InvalidInputError: Weights are not FP32, contain nonfinite values, or do not match
-            the graph's names and shapes.
+        InvalidInputError: Weights are not FP32, contain nonfinite values, do not match
+            the graph's names and shapes, or ``precision`` is invalid or incompatible
+            with the process matmul mode.
         MissingDependencyError: Not on macOS arm64, or Metal is unavailable.
     """
+    parsed = parse_precision(precision)
     if isinstance(checkpoint, str | Path) and Path(checkpoint).suffix.lower() != ".safetensors":
         raise InvalidInputError("Native MedSAM2 weights must use the .safetensors suffix")
-    mx = import_mlx()
-    model = create_model(apply_postprocessing=apply_postprocessing, config=config)
+    mx = prepare_runtime(parsed)
+    from medsam2_mlx.mlx_model import create_model
+
+    model = create_model(
+        apply_postprocessing=apply_postprocessing, config=config, precision=parsed
+    )
     weights = (
         cast(Mapping[str, ArrayInput], mx.load(str(checkpoint), format="safetensors"))
         if isinstance(checkpoint, str | Path)

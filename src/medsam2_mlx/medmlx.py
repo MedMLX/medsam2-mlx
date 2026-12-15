@@ -23,7 +23,6 @@ from medmlx_core.errors import (
 )
 from medmlx_core.files import PathLike, output_targets, publish
 from medmlx_core.outputs import Artifact, artifact
-from medmlx_core.prompts import medsam2_prompt_payload
 from medmlx_core.volumes import save_nifti
 from medmlx_core.weights import weights_file, weights_revision
 from nibabel.nifti2 import Nifti2Image
@@ -52,7 +51,8 @@ from medsam2_mlx._types import (
     RunnerResult,
     SessionState,
 )
-from medsam2_mlx.request import MedSAM2Prompt, MedSAM2RuntimeConfig
+from medsam2_mlx.precision import Precision, parse_precision, prepare_runtime
+from medsam2_mlx.request import MedSAM2Prompt, MedSAM2RuntimeConfig, medsam2_prompt_payload
 
 if TYPE_CHECKING:
     from medsam2_mlx.sam2_base import MedSAM2Model
@@ -376,12 +376,16 @@ def _build_predictor(
         raise _weights_error(weights, error) from error
 
 
-def _load_network(weights: Path, apply_postprocessing: bool) -> MedSAM2Model:
+def _load_network(
+    weights: Path, apply_postprocessing: bool, precision: Precision
+) -> MedSAM2Model:
     """Load converted weights into the ``sam2.1_hiera_t512`` MLX network."""
     from medsam2_mlx.mlx_weights import load_network
 
     try:
-        return load_network(weights, apply_postprocessing=apply_postprocessing)
+        return load_network(
+            weights, apply_postprocessing=apply_postprocessing, precision=precision
+        )
     except (InvalidInputError, OSError, RuntimeError, ValueError) as error:
         raise _weights_error(weights, error) from error
 
@@ -691,6 +695,7 @@ def run(
     apply_postprocessing: bool = True,
     frame_batch_size: int = 1,
     frame_cache_bytes: int | None = None,
+    precision: Precision = "source-fp32",
     overwrite: bool = False,
 ) -> RunnerResult:
     """Segment one or more objects in a volume or frame stack.
@@ -734,8 +739,11 @@ def run(
             Must be positive. Memory and cache limits can reduce the batch size.
         frame_cache_bytes: Nonnegative byte limit for cached frame features.
             Zero recomputes features on demand.
+        precision: Execution precision tier: "source-fp32" (default), "tf32",
+            or "fast-bf16".
         overwrite: Allow replacement of existing outputs.
     """
+    parsed_precision = parse_precision(precision)
     frame_batch_size, frame_cache_bytes = _check_frames(frame_batch_size, frame_cache_bytes)
     apply_postprocessing = _check_checkpoint(weights_path, checkpoint, apply_postprocessing)
     case = _check_case(
@@ -754,11 +762,15 @@ def run(
         stop_after_empty=stop_after_empty,
         overwrite=overwrite,
     )
+    prepare_runtime(parsed_precision)
     weights = weights_file("medsam2", weights_path, checkpoint)
     _require_distinct_outputs((case.mask_output, case.preview_output), (weights,))
     runtime = MedSAM2RuntimeConfig(
-        checkpoint=weights, apply_postprocessing=apply_postprocessing,
-        frame_batch_size=frame_batch_size, frame_cache_bytes=frame_cache_bytes,
+        checkpoint=weights,
+        apply_postprocessing=apply_postprocessing,
+        frame_batch_size=frame_batch_size,
+        frame_cache_bytes=frame_cache_bytes,
+        precision=parsed_precision,
     )
     return _segment(case, _build_predictor(runtime, weights), runtime, weights)
 
@@ -767,17 +779,21 @@ class LoadedMedSAM2:
     """The MedSAM2 network loaded once for several images; see :func:`load_model`."""
 
     def __init__(
-        self, *, weights_path: PathLike | None, checkpoint: str, apply_postprocessing: bool
+        self,
+        *,
+        weights_path: PathLike | None,
+        checkpoint: str,
+        apply_postprocessing: bool,
+        precision: Precision = "source-fp32",
     ) -> None:
+        self._precision: Precision = parse_precision(precision)
         self._apply_postprocessing = _check_checkpoint(
             weights_path, checkpoint, apply_postprocessing
         )
-        from medsam2_mlx._runtime import import_mlx
-
-        self._mx = import_mlx()
+        self._mx = prepare_runtime(self._precision)
         self._weights = weights_file("medsam2", weights_path, checkpoint)
         self._network: MedSAM2Model | None = _load_network(
-            self._weights, self._apply_postprocessing
+            self._weights, self._apply_postprocessing, self._precision
         )
 
     def run(
@@ -823,8 +839,11 @@ class LoadedMedSAM2:
         )
         _require_distinct_outputs((case.mask_output, case.preview_output), (self._weights,))
         runtime = MedSAM2RuntimeConfig(
-            checkpoint=self._weights, apply_postprocessing=self._apply_postprocessing,
-            frame_batch_size=frame_batch_size, frame_cache_bytes=frame_cache_bytes,
+            checkpoint=self._weights,
+            apply_postprocessing=self._apply_postprocessing,
+            frame_batch_size=frame_batch_size,
+            frame_cache_bytes=frame_cache_bytes,
+            precision=self._precision,
         )
         try:
             # A fresh predictor per image keeps no frame features or memories between images.
@@ -851,21 +870,24 @@ def load_model(
     weights_path: PathLike | None = None,
     checkpoint: str = CHECKPOINT_NAME,
     apply_postprocessing: bool = True,
+    precision: Precision = "source-fp32",
 ) -> LoadedMedSAM2:
     """Load the MedSAM2 network once for several images.
 
-    ``weights_path``, ``checkpoint`` and ``apply_postprocessing`` select the network as
-    in :func:`run`; ``LoadedMedSAM2.run`` takes the per-image arguments and writes the
-    same files :func:`run` writes for the same image and prompts.
+    ``weights_path``, ``checkpoint``, ``apply_postprocessing`` and ``precision`` select
+    the network as in :func:`run`; ``LoadedMedSAM2.run`` takes the per-image arguments
+    and writes the same files :func:`run` writes for the same image and prompts.
 
     Raises:
-        InvalidInputError: For an invalid checkpoint name or postprocessing flag.
+        InvalidInputError: For an invalid checkpoint name, postprocessing flag, or
+            precision tier.
         AssetNotReadyError: If the weights do not match the pinned graph.
     """
     return LoadedMedSAM2(
         weights_path=weights_path,
         checkpoint=checkpoint,
         apply_postprocessing=apply_postprocessing,
+        precision=precision,
     )
 
 
@@ -1073,6 +1095,7 @@ def _segment(
             "output_shape": [int(value) for value in labels.shape],
             "output_dtype": "uint16",
             "output_units": "label_index",
+            "precision": runtime.precision,
             "backend": "mlx",
         },
     }

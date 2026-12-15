@@ -21,6 +21,7 @@ from medsam2_mlx._ops import (
     relu,
 )
 from medsam2_mlx._runtime import mx, nn
+from medsam2_mlx.precision import sdpa_fp32_softmax
 
 
 class Attention(nn.Module):
@@ -114,15 +115,34 @@ class RoPEAttention(Attention):
         )
         if q.shape[-2] != k.shape[-2] and not self.rope_k_repeat:
             raise ValueError("Query and key lengths differ without rope_k_repeat")
-        q = apply_rope(q, cos, sin)
-        num_k_rope = k.shape[-2] - num_k_exclude_rope
+        q_fp32 = q if q.dtype == mx.float32 else q.astype(mx.float32)
+        k_fp32 = k if k.dtype == mx.float32 else k.astype(mx.float32)
+        q_fp32 = apply_rope(q_fp32, cos, sin)
+        num_k_rope = k_fp32.shape[-2] - num_k_exclude_rope
         if num_k_rope > 0:
-            if self.rope_k_repeat and num_k_rope % q.shape[-2]:
+            if self.rope_k_repeat and num_k_rope % q_fp32.shape[-2]:
                 raise ValueError("RoPE spatial keys must contain whole query grids")
-            if not self.rope_k_repeat and num_k_rope != q.shape[-2]:
+            if not self.rope_k_repeat and num_k_rope != q_fp32.shape[-2]:
                 raise ValueError("RoPE spatial keys must match the query grid")
-            k = apply_rope_keys(k, cos, sin, num_k_rope)
-        return self._attend(q, k, v)
+            k_fp32 = apply_rope_keys(k_fp32, cos, sin, num_k_rope)
+        compute_dtype = self.out_proj.weight.dtype
+        if compute_dtype == mx.float32:
+            v_fp32 = v if v.dtype == mx.float32 else v.astype(mx.float32)
+            return self._attend(q_fp32, k_fp32, v_fp32)
+        scale = 1.0 / math.sqrt(q_fp32.shape[-1])
+        v_low = v if v.dtype == compute_dtype else v.astype(compute_dtype)
+        if q_fp32.shape[-1] in (64, 96, 128):
+            out = sdpa_fp32_softmax(
+                q_fp32.astype(compute_dtype), k_fp32.astype(compute_dtype), v_low, scale=scale
+            )
+        else:
+            # Scale queries in FP32 before BF16 QK^T so softmax stays in FP32 via precise=True.
+            scores = (q_fp32 * scale).astype(compute_dtype) @ mx.swapaxes(
+                k_fp32.astype(compute_dtype), -1, -2
+            )
+            probs = mx.softmax(scores, axis=-1, precise=True)
+            out = probs @ v_low
+        return self.out_proj(self._recombine_heads(out))
 
 
 class TwoWayAttentionBlock(nn.Module):

@@ -11,12 +11,10 @@ no-object embedding, memory stride 1, and no limit on conditioning frames.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Self, cast
 
 if TYPE_CHECKING:
     from mlx.core import array
-
-from typing import cast
 
 from medsam2_mlx._ops import MLP, Conv2d, get_1d_sine_pe, interpolate_bilinear
 from medsam2_mlx._runtime import as_mx, mx, nn
@@ -30,16 +28,15 @@ from medsam2_mlx._types import (
     Tensor,
     TrackOutput,
 )
+from medsam2_mlx.config import NO_OBJ_SCORE as NO_OBJ_SCORE
 from medsam2_mlx.config import SAM2_1_HIERA_T512, Sam2Config
 from medsam2_mlx.image_encoder import ImageEncoder
 from medsam2_mlx.mask_decoder import MaskDecoder
 from medsam2_mlx.memory_attention import MemoryAttention
 from medsam2_mlx.memory_encoder import MemoryEncoder
+from medsam2_mlx.precision import Precision, parse_precision
 from medsam2_mlx.prompt_encoder import PromptEncoder
 from medsam2_mlx.transformer import TwoWayTransformer
-
-# Mask logit given to an object the model scores as absent (upstream's NO_OBJ_SCORE).
-NO_OBJ_SCORE = -1024.0
 
 
 def flatten_hw(x: array) -> array:
@@ -73,9 +70,11 @@ class MedSAM2Model(nn.Module):
         *,
         binarize_mask_from_pts_for_mem_enc: bool = False,
         dynamic_multimask_via_stability: bool = False,
+        precision: Precision = "source-fp32",
     ) -> None:
         """Build the configured image, memory and prompt-driven segmentation graph."""
         super().__init__()
+        self.precision: Precision = parse_precision(precision)
         self.config = config
         hidden = config.hidden_dim
         mem_dim = config.mem_dim
@@ -85,7 +84,7 @@ class MedSAM2Model(nn.Module):
         self.num_maskmem = config.num_maskmem
         self.max_obj_ptrs_in_encoder = config.max_obj_ptrs_in_encoder
         self.binarize_mask_from_pts_for_mem_enc = binarize_mask_from_pts_for_mem_enc
-        self.image_encoder = ImageEncoder(config.image_encoder)
+        self.image_encoder = ImageEncoder(config.image_encoder, precision=self.precision)
         self.mask_downsample = Conv2d(1, 1, kernel_size=4, stride=4)
         self.memory_attention = MemoryAttention(
             hidden,
@@ -93,6 +92,7 @@ class MedSAM2Model(nn.Module):
             config.memory_attention.num_layers,
             config.memory_attention.dim_feedforward,
             config.memory_attention.rope_theta,
+            precision=self.precision,
         )
         self.memory_encoder = MemoryEncoder(hidden, mem_dim, config.memory_encoder)
         self.maskmem_tpos_enc = mx.zeros((config.num_maskmem, 1, 1, mem_dim))
@@ -122,6 +122,15 @@ class MedSAM2Model(nn.Module):
         )
         self.obj_ptr_proj = MLP(hidden, hidden, hidden, 3)
         self.obj_ptr_tpos_proj = nn.Linear(hidden, mem_dim)
+
+    def load_weights(
+        self, file_or_weights: str | list[tuple[str, array]], strict: bool = True
+    ) -> Self:
+        """Load checkpoint weights and apply this model's precision tier to eligible modules."""
+        super().load_weights(file_or_weights, strict=strict)
+        self.image_encoder.apply_precision(self.precision)
+        self.memory_attention.apply_precision(self.precision)
+        return self
 
     # --- image features -------------------------------------------------------------
 

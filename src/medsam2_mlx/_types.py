@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
 import numpy as np
 import numpy.typing as npt
 from medmlx_core.outputs import RunResult
+from medmlx_core.precision_tiers import Precision
 from medmlx_core.typing import HostArray
 
 if TYPE_CHECKING:
@@ -215,6 +216,7 @@ class RunnerArguments(TypedDict, total=False):
     slice_range: Sequence[int] | None
     stop_after_empty: int | None
     apply_postprocessing: bool
+    precision: Precision
     overwrite: bool
 
 
@@ -246,6 +248,7 @@ class RunnerDetails(TypedDict):
     output_shape: list[int]
     output_dtype: Literal["uint16"]
     output_units: Literal["label_index"]
+    precision: Precision
     backend: Literal["mlx"]
 
 
