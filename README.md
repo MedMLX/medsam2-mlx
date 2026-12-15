@@ -57,6 +57,21 @@ downloads them ahead of time. For local weights, pass a folder containing
 four MedSAM2 checkpoints; pass that folder as `weights_path` and the file name as
 `checkpoint`.
 
+To segment several images with one loaded network, use `load_model`. It takes
+`weights_path`, `checkpoint` and `apply_postprocessing`; each `model.run` call takes
+the other arguments of `run`:
+
+```python
+from medsam2_mlx import load_model
+
+with load_model() as model:
+    for case, box, frame in [("ct1", [120, 140, 180, 200], 40), ("ct2", [90, 110, 150, 170], 55)]:
+        model.run(
+            image_path=f"{case}.nii.gz", output_dir=f"out/{case}",
+            box_xyxy_pixels=box, frame_index=frame, propagation="both",
+        )
+```
+
 ### Inputs and outputs
 
 | Argument | Meaning |

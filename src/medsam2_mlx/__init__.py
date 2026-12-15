@@ -5,7 +5,7 @@ from __future__ import annotations
 from importlib import import_module
 from typing import TYPE_CHECKING
 
-from medsam2_mlx.medmlx import run
+from medsam2_mlx.medmlx import load_model, run
 from medsam2_mlx.request import (
     MedSAM2Prompt,
     MedSAM2RuntimeConfig,
@@ -24,6 +24,7 @@ __all__ = [
     "PreparedVideoFrames",
     "build_predictor",
     "create_model",
+    "load_model",
     "load_network",
     "run",
 ]

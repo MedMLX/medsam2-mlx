@@ -321,6 +321,31 @@ def test_run_with_seeded_network_matches_upstream(
         np.testing.assert_array_equal(masks[0], scores > 0)
 
 
+
+def test_loaded_model_matches_upstream_across_images(
+    tmp_path: Path, seeded_weights: Path
+) -> None:
+    """One loaded network reproduces several recorded upstream cases in turn."""
+    names = ["ct3_box_both", "slice2d_points", "ct3_two_objects_forward"]
+    with np.load(reference_path("runner_run.npz"), allow_pickle=False) as data:
+        expected = {
+            name: {
+                key.removeprefix(f"post/{name}/"): data[key]
+                for key in data.files
+                if key.startswith(f"post/{name}/")
+            }
+            for name in names
+        }
+    with medmlx.load_model(weights_path=seeded_weights) as model:
+        for name in names:
+            run = NETWORK_RUNS[name]
+            volume, mask = prepare_inputs(tmp_path / name, run)
+            output_dir = tmp_path / name / "out"
+            result = model.run(**_arguments(run, volume, mask), output_dir=output_dir)
+            _check_outputs(result, volume, output_dir, expected[name])
+    with pytest.raises(RuntimeError, match="closed"):
+        model.run(image_path=tmp_path / names[0], output_dir=tmp_path / "again")
+
 def test_multiframe_run_removes_prior_preview(
     tmp_path: Path, seeded_weights: Path
 ) -> None:

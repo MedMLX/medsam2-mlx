@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 import numpy as np
 from medmlx_core.declarations import ModelDeclaration
@@ -54,12 +54,16 @@ from medsam2_mlx._types import (
 )
 from medsam2_mlx.request import MedSAM2Prompt, MedSAM2RuntimeConfig
 
+if TYPE_CHECKING:
+    from medsam2_mlx.sam2_base import MedSAM2Model
+
 __all__ = [
     "CHECKPOINT_NAME",
     "MASK_NAME",
     "MODEL",
     "PREVIEW_NAME",
     "PROPAGATION_MODES",
+    "LoadedMedSAM2",
     "MaskResult",
     "Session",
     "create_session",
@@ -67,6 +71,7 @@ __all__ = [
     "ensure_uint8_stack",
     "load_frame_folder",
     "load_image_stack",
+    "load_model",
     "load_npz_stack",
     "load_source_aligned_mask",
     "mask_result",
@@ -84,6 +89,7 @@ MODEL: ModelDeclaration = {
     "label": "MedSAM2",
     "task": "segmentation",
     "run": "medsam2_mlx.medmlx:run",
+    "cohort": "medsam2_mlx.medmlx:load_model",
     # Measured MLX peak for one box tracked through 21 slices of a 512x512x147 CT.
     "peak_memory_gb": 1.3,
     "summary": (
@@ -351,25 +357,43 @@ def _require_distinct_outputs(outputs: Sequence[Path], inputs: Sequence[Path]) -
         raise InvalidInputError("MedSAM2 outputs must differ from input images, masks and weights")
 
 
-def _build_predictor(runtime: MedSAM2RuntimeConfig, weights: Path) -> RunnerPredictor[SessionState]:
-    """Load converted weights into the ``sam2.1_hiera_t512`` MLX predictor."""
+def _build_predictor(
+    runtime: MedSAM2RuntimeConfig, weights: Path, network: MedSAM2Model | None = None
+) -> RunnerPredictor[SessionState]:
+    """Build the ``sam2.1_hiera_t512`` MLX predictor around ``network`` or ``weights``."""
     from medsam2_mlx.mlx_predictor import build_predictor
 
     try:
         return build_predictor(
             runtime,
             weights=weights,
+            model=network,
             retain_history=False,
             _binary_output=True,
             _prefetch_host_frames=True,
         )
     except (InvalidInputError, OSError, RuntimeError, ValueError) as error:
-        raise AssetNotReadyError(
-            f"MedSAM2 MLX weights {weights} do not match the pinned sam2.1_hiera_t512 "
-            f"graph: {error}",
-            reason=f"incompatible {weights}",
-            hint=_WEIGHTS_HINT,
-        ) from error
+        raise _weights_error(weights, error) from error
+
+
+def _load_network(weights: Path, apply_postprocessing: bool) -> MedSAM2Model:
+    """Load converted weights into the ``sam2.1_hiera_t512`` MLX network."""
+    from medsam2_mlx.mlx_weights import load_network
+
+    try:
+        return load_network(weights, apply_postprocessing=apply_postprocessing)
+    except (InvalidInputError, OSError, RuntimeError, ValueError) as error:
+        raise _weights_error(weights, error) from error
+
+
+def _weights_error(weights: Path, error: Exception) -> AssetNotReadyError:
+    """Describe weights that do not load into the pinned graph."""
+    return AssetNotReadyError(
+        f"MedSAM2 MLX weights {weights} do not match the pinned sam2.1_hiera_t512 "
+        f"graph: {error}",
+        reason=f"incompatible {weights}",
+        hint=_WEIGHTS_HINT,
+    )
 
 
 def _require_bool(name: str, value: object) -> bool:
@@ -674,6 +698,7 @@ def run(
     For one object, supply a box, labeled points, both, or a seed mask.
     Use prompts for multiple objects. On NIfTI input, x and y follow the
     first two stored voxel axes and the frame index follows the third.
+    To segment several images with one loaded network, use :func:`load_model`.
 
     Args:
         image_path: NIfTI volume or slice, RECIST .npz stack or JPEG frame folder.
@@ -711,6 +736,141 @@ def run(
             Zero recomputes features on demand.
         overwrite: Allow replacement of existing outputs.
     """
+    frame_batch_size, frame_cache_bytes = _check_frames(frame_batch_size, frame_cache_bytes)
+    apply_postprocessing = _check_checkpoint(weights_path, checkpoint, apply_postprocessing)
+    case = _check_case(
+        image_path=image_path,
+        output_dir=output_dir,
+        box_xyxy_pixels=box_xyxy_pixels,
+        points_xy_pixels=points_xy_pixels,
+        point_labels=point_labels,
+        prompt_mask_path=prompt_mask_path,
+        frame_index=frame_index,
+        obj_id=obj_id,
+        prompts=prompts,
+        hu_window=hu_window,
+        propagation=propagation,
+        slice_range=slice_range,
+        stop_after_empty=stop_after_empty,
+        overwrite=overwrite,
+    )
+    weights = weights_file("medsam2", weights_path, checkpoint)
+    _require_distinct_outputs((case.mask_output, case.preview_output), (weights,))
+    runtime = MedSAM2RuntimeConfig(
+        checkpoint=weights, apply_postprocessing=apply_postprocessing,
+        frame_batch_size=frame_batch_size, frame_cache_bytes=frame_cache_bytes,
+    )
+    return _segment(case, _build_predictor(runtime, weights), runtime, weights)
+
+
+class LoadedMedSAM2:
+    """The MedSAM2 network loaded once for several images; see :func:`load_model`."""
+
+    def __init__(
+        self, *, weights_path: PathLike | None, checkpoint: str, apply_postprocessing: bool
+    ) -> None:
+        self._apply_postprocessing = _check_checkpoint(
+            weights_path, checkpoint, apply_postprocessing
+        )
+        from medsam2_mlx._runtime import import_mlx
+
+        self._mx = import_mlx()
+        self._weights = weights_file("medsam2", weights_path, checkpoint)
+        self._network: MedSAM2Model | None = _load_network(
+            self._weights, self._apply_postprocessing
+        )
+
+    def run(
+        self,
+        *,
+        image_path: PathLike,
+        output_dir: PathLike,
+        box_xyxy_pixels: Sequence[float] | None = None,
+        points_xy_pixels: Sequence[Sequence[float]] | None = None,
+        point_labels: Sequence[int] | None = None,
+        prompt_mask_path: str | Path | None = None,
+        frame_index: int = 0,
+        obj_id: int = 1,
+        prompts: Sequence[Mapping[str, object]] | None = None,
+        hu_window: Sequence[float] | None = None,
+        propagation: Literal["none", "forward", "reverse", "both"] = "none",
+        slice_range: Sequence[int] | None = None,
+        stop_after_empty: int | None = 8,
+        frame_batch_size: int = 1,
+        frame_cache_bytes: int | None = None,
+        overwrite: bool = False,
+    ) -> RunnerResult:
+        """Segment one image with the loaded network; arguments and outputs as in :func:`run`."""
+        network = self._network
+        if network is None:
+            raise RuntimeError("This MedSAM2 model is closed")
+        frame_batch_size, frame_cache_bytes = _check_frames(frame_batch_size, frame_cache_bytes)
+        case = _check_case(
+            image_path=image_path,
+            output_dir=output_dir,
+            box_xyxy_pixels=box_xyxy_pixels,
+            points_xy_pixels=points_xy_pixels,
+            point_labels=point_labels,
+            prompt_mask_path=prompt_mask_path,
+            frame_index=frame_index,
+            obj_id=obj_id,
+            prompts=prompts,
+            hu_window=hu_window,
+            propagation=propagation,
+            slice_range=slice_range,
+            stop_after_empty=stop_after_empty,
+            overwrite=overwrite,
+        )
+        _require_distinct_outputs((case.mask_output, case.preview_output), (self._weights,))
+        runtime = MedSAM2RuntimeConfig(
+            checkpoint=self._weights, apply_postprocessing=self._apply_postprocessing,
+            frame_batch_size=frame_batch_size, frame_cache_bytes=frame_cache_bytes,
+        )
+        try:
+            # A fresh predictor per image keeps no frame features or memories between images.
+            predictor = _build_predictor(runtime, self._weights, network)
+            return _segment(case, predictor, runtime, self._weights)
+        finally:
+            # Freed buffers left in MLX's cache would add to the next image's footprint.
+            self._mx.clear_cache()
+
+    def close(self) -> None:
+        """Release the network; later calls to :meth:`run` fail."""
+        self._network = None
+        self._mx.clear_cache()
+
+    def __enter__(self) -> LoadedMedSAM2:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def load_model(
+    *,
+    weights_path: PathLike | None = None,
+    checkpoint: str = CHECKPOINT_NAME,
+    apply_postprocessing: bool = True,
+) -> LoadedMedSAM2:
+    """Load the MedSAM2 network once for several images.
+
+    ``weights_path``, ``checkpoint`` and ``apply_postprocessing`` select the network as
+    in :func:`run`; ``LoadedMedSAM2.run`` takes the per-image arguments and writes the
+    same files :func:`run` writes for the same image and prompts.
+
+    Raises:
+        InvalidInputError: For an invalid checkpoint name or postprocessing flag.
+        AssetNotReadyError: If the weights do not match the pinned graph.
+    """
+    return LoadedMedSAM2(
+        weights_path=weights_path,
+        checkpoint=checkpoint,
+        apply_postprocessing=apply_postprocessing,
+    )
+
+
+def _check_frames(frame_batch_size: int, frame_cache_bytes: int | None) -> tuple[int, int | None]:
+    """Return the frame batch size and feature cache limit once both are valid."""
     frame_batch_size = _require_int("frame_batch_size", frame_batch_size)
     if frame_batch_size < 1:
         raise InvalidInputError("frame_batch_size must be a positive integer")
@@ -718,11 +878,57 @@ def run(
         frame_cache_bytes = _require_int("frame_cache_bytes", frame_cache_bytes)
         if frame_cache_bytes < 0:
             raise InvalidInputError("frame_cache_bytes must be nonnegative")
+    return frame_batch_size, frame_cache_bytes
+
+
+def _check_checkpoint(
+    weights_path: PathLike | None, checkpoint: str, apply_postprocessing: bool
+) -> bool:
+    """Check the checkpoint name and return the postprocessing flag once valid."""
     apply_postprocessing = _require_bool("apply_postprocessing", apply_postprocessing)
     if not isinstance(cast(object, checkpoint), str) or Path(checkpoint).name != checkpoint:
         raise InvalidInputError("MedSAM2 checkpoint must be a file name inside the model folder")
     if weights_path is None and checkpoint != CHECKPOINT_NAME:
         raise InvalidInputError(f"MedSAM2 checkpoint {checkpoint} needs weights_path")
+    return apply_postprocessing
+
+
+@dataclass(frozen=True)
+class _Case:
+    """One image's checked source, prompts, tracking options and output paths."""
+
+    source_path: Path
+    mask_output: Path
+    preview_output: Path
+    source: NiftiImage
+    stack: HostArray
+    prompt_tuple: tuple[MedSAM2Prompt, ...]
+    object_ids: list[int]
+    single_prompt_mask_path: Path | None
+    window: tuple[float, float] | None
+    propagation: Literal["none", "forward", "reverse", "both"]
+    requested_range: tuple[int, int] | None
+    stop_after_empty: int | None
+
+
+def _check_case(
+    *,
+    image_path: PathLike,
+    output_dir: PathLike,
+    box_xyxy_pixels: Sequence[float] | None,
+    points_xy_pixels: Sequence[Sequence[float]] | None,
+    point_labels: Sequence[int] | None,
+    prompt_mask_path: str | Path | None,
+    frame_index: int,
+    obj_id: int,
+    prompts: Sequence[Mapping[str, object]] | None,
+    hu_window: Sequence[float] | None,
+    propagation: Literal["none", "forward", "reverse", "both"],
+    slice_range: Sequence[int] | None,
+    stop_after_empty: int | None,
+    overwrite: bool,
+) -> _Case:
+    """Check one image's arguments, read it and build its prompts."""
     if propagation not in PROPAGATION_MODES:
         raise InvalidInputError(
             f"MedSAM2 propagation must be one of {', '.join(PROPAGATION_MODES)}, "
@@ -767,23 +973,40 @@ def run(
         propagation=propagation,
         requested_range=requested_range,
     )
-
-    weights = weights_file("medsam2", weights_path, checkpoint)
-    _require_distinct_outputs((mask_output, preview_output), (weights,))
-    runtime = MedSAM2RuntimeConfig(
-        checkpoint=weights, apply_postprocessing=apply_postprocessing,
-        frame_batch_size=frame_batch_size, frame_cache_bytes=frame_cache_bytes,
+    return _Case(
+        source_path=source_path,
+        mask_output=mask_output,
+        preview_output=preview_output,
+        source=source,
+        stack=stack,
+        prompt_tuple=prompt_tuple,
+        object_ids=object_ids,
+        single_prompt_mask_path=single_prompt_mask_path,
+        window=window,
+        propagation=propagation,
+        requested_range=requested_range,
+        stop_after_empty=stop_after_empty,
     )
-    predictor = _build_predictor(runtime, weights)
+
+
+def _segment(
+    case: _Case,
+    predictor: RunnerPredictor[SessionState],
+    runtime: MedSAM2RuntimeConfig,
+    weights: Path,
+) -> RunnerResult:
+    """Track the prompted objects through one checked image and publish its mask."""
+    source, stack, prompt_tuple = case.source, case.stack, case.prompt_tuple
+    mask_output, preview_output = case.mask_output, case.preview_output
     try:
         session = create_session(stack, predictor, runtime)
         mask_volume = run_prompted_session(
             session,
             prompt_tuple=prompt_tuple,
-            propagation=propagation,
+            propagation=case.propagation,
             max_frame_num_to_track=None,
-            slice_range=requested_range,
-            stop_after_empty=stop_after_empty,
+            slice_range=case.requested_range,
+            stop_after_empty=case.stop_after_empty,
         )
     except MedmlxError:
         raise
@@ -810,13 +1033,16 @@ def run(
     if preview_output in writes:
         outputs["preview"] = preview_output.as_posix()
     labelled = np.flatnonzero(mask_volume.reshape(mask_volume.shape[0], -1).any(axis=1))
-    from_nifti = not source_path.is_dir() and source_path.suffix.lower() != ".npz"
+    from_nifti = not case.source_path.is_dir() and case.source_path.suffix.lower() != ".npz"
     artifacts: dict[str, Artifact] = {
         "mask": artifact(
             kind="label_map",
             coordinate_space="image_physical" if from_nifti else "pixel",
             grid_of="image_path" if from_nifti else None,
-            labels=[{"value": value, "name": f"object {value}"} for value in sorted(object_ids)],
+            labels=[
+                {"value": value, "name": f"object {value}"}
+                for value in sorted(case.object_ids)
+            ],
         )
     }
     if preview_output in writes:
@@ -834,13 +1060,15 @@ def run(
             "object_ids": sorted({item.obj_id for item in prompt_tuple}),
             "prompts": [medsam2_prompt_payload(item) for item in prompt_tuple],
             "prompt_mask_path": (
-                None if single_prompt_mask_path is None else single_prompt_mask_path.as_posix()
+                None
+                if case.single_prompt_mask_path is None
+                else case.single_prompt_mask_path.as_posix()
             ),
-            "hu_window": None if window is None else list(window),
-            "propagation": propagation,
-            "slice_range": None if requested_range is None else list(requested_range),
-            "stop_after_empty": stop_after_empty,
-            "postprocessing_applied": apply_postprocessing,
+            "hu_window": None if case.window is None else list(case.window),
+            "propagation": case.propagation,
+            "slice_range": None if case.requested_range is None else list(case.requested_range),
+            "stop_after_empty": case.stop_after_empty,
+            "postprocessing_applied": runtime.apply_postprocessing,
             "coordinate_space": "image_voxel",
             "output_shape": [int(value) for value in labels.shape],
             "output_dtype": "uint16",
