@@ -63,7 +63,7 @@ def load_network(
             the graph's names and shapes.
         MissingDependencyError: Not on macOS arm64, or Metal is unavailable.
     """
-    if isinstance(checkpoint, str | Path) and Path(checkpoint).suffix != ".safetensors":
+    if isinstance(checkpoint, str | Path) and Path(checkpoint).suffix.lower() != ".safetensors":
         raise InvalidInputError("Native MedSAM2 weights must use the .safetensors suffix")
     mx = import_mlx()
     model = create_model(apply_postprocessing=apply_postprocessing, config=config)

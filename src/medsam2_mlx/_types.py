@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import io
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -197,88 +196,6 @@ class RunnerPredictor[StateT](Protocol):
         ...
     def reset_state(self, inference_state: StateT) -> None:
         """Clear the predictor prompts and tracked state."""
-        ...
-
-
-class NiftiProxy(Protocol):
-    slope: float
-    inter: float
-    offset: int
-
-    def get_unscaled(self) -> NumericArray:
-        """Return stored voxel values before NIfTI slope and intercept."""
-        ...
-    def __array__(self, dtype: object = None) -> NumericArray:
-        """Expose the proxy as an array, applying its normal scaling."""
-        ...
-
-
-class NiftiHeader(Protocol):
-    def as_byteswapped(self) -> NiftiHeader:
-        """Return the same header in the opposite byte order."""
-        ...
-    def set_slope_inter(self, slope: float | None, inter: float | None = None) -> None:
-        """Set the NIfTI data scaling slope and intercept."""
-        ...
-
-
-class NiftiImage(Protocol):
-    dataobj: NiftiProxy
-    affine: NumericArray
-    header: NiftiHeader
-    shape: tuple[int, ...]
-
-    def set_data_dtype(self, datatype: object) -> None:
-        """Set the stored NIfTI voxel dtype."""
-        ...
-    def get_data_dtype(self) -> np.dtype[np.generic]:
-        """Return the stored NIfTI voxel dtype."""
-        ...
-    def set_qform(
-        self, affine: HostArray | None, code: int | str | None = None, strip_shears: bool = True
-    ) -> None:
-        """Set the qform affine and optional code, with shear handling."""
-        ...
-    def set_sform(self, affine: HostArray | None, code: int | str | None = None) -> None:
-        """Set the sform affine and optional code."""
-        ...
-    def to_filename(self, filename: Path) -> None:
-        """Write the image to a path using its format."""
-        ...
-    def to_stream(self, io_obj: io.IOBase) -> None:
-        """Serialize the complete single-file NIfTI to a stream."""
-        ...
-    def set_filename(self, filename: str) -> None:
-        """Record the file path on the image's file map."""
-        ...
-
-
-class NiftiConstructor(Protocol):
-    def __call__(
-        self, dataobj: HostArray, affine: HostArray | None, header: NiftiHeader | None = None
-    ) -> NiftiImage:
-        """Construct a NIfTI image from data, affine and optional header."""
-        ...
-
-
-class FileBasedImages(Protocol):
-    ImageFileError: type[Exception]
-
-
-class SpatialImages(Protocol):
-    HeaderDataError: type[Exception]
-
-
-class NiftiRuntime(Protocol):
-    Nifti1Image: NiftiConstructor
-    filebasedimages: FileBasedImages
-    spatialimages: SpatialImages
-
-    def load(self, filename: str | Path) -> NiftiImage:
-        """Load a NIfTI image from the given path."""
-        ...
-    def save(self, img: NiftiImage, filename: str | Path) -> None:
-        """Write a NIfTI image to the given path."""
         ...
 
 

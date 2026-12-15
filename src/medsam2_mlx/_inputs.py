@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import gzip
+import math
 import zlib
 from collections.abc import Generator, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -12,11 +13,19 @@ from math import prod
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
+import nibabel as nib
 import numpy as np
-from medmlx_core.errors import InvalidInputError, MissingDependencyError
+from medmlx_core.errors import InvalidInputError
+from nibabel.arrayproxy import ArrayProxy
+from nibabel.filebasedimages import ImageFileError
+from nibabel.nifti1 import Nifti1Image
+from nibabel.nifti2 import Nifti2Image
+from nibabel.spatialimages import HeaderDataError
 
-from medsam2_mlx._types import BoolArray, HostArray, NiftiImage, NiftiRuntime, NumericArray
+from medsam2_mlx._types import BoolArray, HostArray, NumericArray
 from medsam2_mlx.request import MedSAM2Prompt
+
+type NiftiImage = Nifti1Image | Nifti2Image
 
 if TYPE_CHECKING:
     from medmlx_core.typing import MlxRuntime
@@ -27,31 +36,20 @@ _BLOCK_VOXELS = 1 << 18
 FRAME_SUFFIXES = (".jpg", ".jpeg")
 
 
-def nibabel_runtime() -> NiftiRuntime:
-    """Import nibabel lazily so it is only required when NIfTI input is read."""
-    try:
-        import nibabel
-    except ImportError as error:
-        raise MissingDependencyError(
-            "Reading NIfTI volumes requires nibabel",
-            hint="Install nibabel (a medsam2-mlx dependency) in this environment.",
-        ) from error
-    return cast(NiftiRuntime, nibabel)
-
-
 def is_nifti(path: Path) -> bool:
     """Recognize .nii or .nii.gz input path suffixes."""
-    return path.name.endswith(".nii.gz") or path.suffix.lower() == ".nii"
+    return path.name.lower().endswith(".nii.gz") or path.suffix.lower() == ".nii"
 
 
 @contextmanager
 def _nifti_source(path: Path) -> Generator[NiftiImage]:
-    nib = nibabel_runtime()
     try:
-        image = nib.load(path)
-        if image.get_data_dtype().kind == "V":
+        loaded = nib.load(path)
+        if not isinstance(loaded, (Nifti1Image, Nifti2Image)):
+            raise InvalidInputError(f"Unreadable MedSAM2 NIfTI {path}: unsupported NIfTI format")
+        if loaded.get_data_dtype().kind == "V":
             raise InvalidInputError(f"MedSAM2 NIfTI voxels must be real scalars: {path}")
-        yield image
+        yield loaded
     except InvalidInputError:
         raise
     except (
@@ -59,8 +57,8 @@ def _nifti_source(path: Path) -> Generator[NiftiImage]:
         EOFError,
         ValueError,
         zlib.error,
-        nib.filebasedimages.ImageFileError,
-        nib.spatialimages.HeaderDataError,
+        ImageFileError,
+        HeaderDataError,
     ) as error:
         raise InvalidInputError(f"Unreadable MedSAM2 NIfTI {path}: {error}") from error
 
@@ -99,6 +97,8 @@ def _windowed_stack(
     pending: list[NumericArray] = []
     low, high = np.inf, -np.inf
     written = 0
+    if not isinstance(image.dataobj, ArrayProxy):
+        raise InvalidInputError(f"MedSAM2 NIfTI must be backed by a voxel array: {path}")
     with (
         _gzip_voxels(path, image.dataobj.offset) as stream,
         ThreadPoolExecutor(max_workers=1) as pool,
@@ -156,12 +156,14 @@ def read_nifti(path: Path) -> tuple[NiftiImage, NumericArray]:
 
 def _voxel_values(path: Path, image: NiftiImage) -> NumericArray:
     proxy = image.dataobj
-    if path.suffix == ".gz" and all(image.shape):
+    if not isinstance(proxy, ArrayProxy):
+        raise InvalidInputError(f"MedSAM2 NIfTI must be backed by a voxel array: {path}")
+    if path.suffix.lower() == ".gz" and all(image.shape):
         raw = cast(NumericArray, np.empty(image.shape, dtype=image.get_data_dtype(), order="F"))
         with _gzip_voxels(path, proxy.offset) as stream:
             _read_block(stream, raw)
     else:
-        raw = np.asanyarray(proxy.get_unscaled())
+        raw = cast(NumericArray, np.asanyarray(proxy.get_unscaled()))
     slope, intercept = float(proxy.slope), float(proxy.inter)
     if np.iscomplexobj(raw):
         raise InvalidInputError(f"MedSAM2 NIfTI voxels must be real: {path}")
@@ -200,10 +202,11 @@ def load_image_stack(
         dtype = image.get_data_dtype()
         if (
             hu_window is not None
-            and path.suffix == ".gz"
+            and path.suffix.lower() == ".gz"
             and len(image.shape) == 3
             and prod(image.shape) > _BLOCK_VOXELS
             and (dtype.kind == "f" or (dtype.kind in "iu" and dtype.itemsize <= 2))
+            and isinstance(image.dataobj, ArrayProxy)
             and image.dataobj.slope == 1.0
             and image.dataobj.inter == 0.0
         ):
@@ -221,15 +224,19 @@ def load_npz_stack(path: Path) -> tuple[HostArray, tuple[float, float, float] | 
             if "imgs" not in data.files:
                 raise InvalidInputError(f"MedSAM2 NPZ input {path} is missing an 'imgs' array")
             stack = np.asarray(data["imgs"])
-            spacing = (
-                tuple(float(value) for value in np.asarray(data["spacing"]).reshape(-1)[:3])
-                if "spacing" in data.files
-                else None
-            )
+            raw_spacing = np.asarray(data["spacing"]) if "spacing" in data.files else None
     except (OSError, EOFError, ValueError) as error:
         raise InvalidInputError(f"Unreadable MedSAM2 NPZ {path}: {error}") from error
-    if spacing is not None and len(spacing) != 3:
-        raise InvalidInputError(f"MedSAM2 NPZ 'spacing' must have 3 values: {path}")
+    spacing: tuple[float, float, float] | None = None
+    if raw_spacing is not None:
+        if raw_spacing.dtype.kind not in "iuf" or raw_spacing.size != 3:
+            raise InvalidInputError(f"MedSAM2 NPZ 'spacing' must have 3 values: {path}")
+        values = [float(value) for value in raw_spacing.reshape(-1)]
+        if not all(math.isfinite(value) and value > 0.0 for value in values):
+            raise InvalidInputError(
+                f"MedSAM2 NPZ 'spacing' must contain 3 finite positive values: {path}"
+            )
+        spacing = (values[0], values[1], values[2])
     if stack.ndim == 2:
         stack = stack[None, :, :]
     elif stack.ndim != 3:
@@ -281,9 +288,8 @@ def placeholder_source(
     stack: HostArray, *, spacing: tuple[float, float, float] | None
 ) -> NiftiImage:
     """Build a synthetic NIfTI image so non-NIfTI inputs reuse the NIfTI output writer."""
-    nib = nibabel_runtime()
     affine = np.eye(4, dtype=np.float64) if spacing is None else np.diag([*spacing, 1.0])
-    return nib.Nifti1Image(stack.T, affine)
+    return Nifti1Image(stack.T, affine)
 
 
 def ensure_uint8_stack(
@@ -432,13 +438,6 @@ def load_source_aligned_mask(
         )
     if not is_nifti(input_path):
         raise InvalidInputError("NIfTI mask prompts require a NIfTI input volume")
-    nib = nibabel_runtime()
-    try:
-        raw_mask = np.asanyarray(nib.load(mask_path).dataobj)
-    except (OSError, EOFError, ValueError, nib.filebasedimages.ImageFileError) as error:
-        raise InvalidInputError(f"Unreadable MedSAM2 mask {mask_path}: {error}") from error
-    if not np.isfinite(raw_mask).all():
-        raise InvalidInputError("MedSAM2 mask must contain only finite values")
     mask_image, mask = read_nifti(mask_path)
     if mask.ndim == 2 and len(source.shape) == 2:
         # Match the singleton slice axis added to a 2D input by ensure_uint8_stack.
@@ -447,10 +446,10 @@ def load_source_aligned_mask(
         raise InvalidInputError(
             f"MedSAM2 mask shape {mask.shape} does not match source shape {shape}"
         )
-    if not np.array_equal(mask_image.affine, source.affine):
+    if mask_image.affine is None or source.affine is None or not np.array_equal(
+        mask_image.affine, source.affine
+    ):
         raise InvalidInputError("MedSAM2 mask affine/grid does not match the source NIfTI volume")
-    if not np.isfinite(mask).all():
-        raise InvalidInputError("MedSAM2 mask must contain only finite values")
     if not np.all(np.isin(mask, (0, 1))):
         raise InvalidInputError("MedSAM2 mask must be binary with values 0 and 1")
     if np.any(mask[:frame_idx]) or np.any(mask[frame_idx + 1 :]):

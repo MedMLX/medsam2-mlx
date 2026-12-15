@@ -24,7 +24,11 @@ from collections.abc import Callable, Sequence
 from functools import lru_cache
 
 import numpy as np
-from medmlx_core.typing import MetalKernel
+from medmlx_core.hole_fill import fill_small_holes_fp32 as _core_fill_small_holes_fp32
+from medmlx_core.resize_2d import interpolate_bicubic as _core_interpolate_bicubic
+from medmlx_core.resize_2d import interpolate_bilinear as _core_interpolate_bilinear
+from medmlx_core.rope_2d import apply_rope as _core_apply_rope
+from medmlx_core.rope_2d import apply_rope_keys as _core_apply_rope_keys
 
 from medsam2_mlx._runtime import mx, nn
 
@@ -73,6 +77,7 @@ class Conv2d(nn.Module):
         self.stride = stride
         self.padding = padding
         self.groups = groups
+        self._nhwc_cache: tuple[array, array] | None = None
 
     def nhwc(self, x: array) -> array:
         """Apply to an NHWC input and return NHWC."""
@@ -80,9 +85,15 @@ class Conv2d(nn.Module):
                 and self.stride == 1 and self.padding == 0):
             weight = mx.reshape(self.weight, (self.weight.shape[0], -1))
             return x @ weight.T + self.bias
+        cached = self._nhwc_cache
+        if cached is not None and cached[0] is self.weight:
+            nhwc_weight = cached[1]
+        else:
+            nhwc_weight = mx.contiguous(mx.transpose(self.weight, (0, 2, 3, 1)))
+            self._nhwc_cache = (self.weight, nhwc_weight)
         y = mx.conv2d(
             x,
-            mx.transpose(self.weight, (0, 2, 3, 1)),
+            nhwc_weight,
             stride=self.stride,
             padding=self.padding,
             groups=self.groups,
@@ -298,440 +309,36 @@ def axial_rope_device(dim: int, end_x: int, end_y: int, theta: float) -> tuple[a
         return mx.array(cos), mx.array(sin)
 
 
-@lru_cache(maxsize=1)
-def _rope_kernel() -> MetalKernel:
-    """Build the cached single-launch rotation kernel.
-
-    Template constants describe the flat pair grid: ``HALF`` is ``D / 2``,
-    ``ROW_LEN`` is the input's ``L``, ``TABLE_ROWS`` is ``cos.shape[0]``,
-    ``ROTATE_ROWS`` is how many leading positions per ``ROW_LEN`` row are
-    rotated, and ``TOTAL_PAIRS`` bounds the grid. Rows beyond ``ROTATE_ROWS``
-    copy through unchanged, so a key launch can leave the trailing
-    object-pointer keys untouched without a separate concatenate.
-
-    ``ensure_row_contiguous`` makes MLX copy noncontiguous inputs into logical
-    row-major order before launch. Every thread owns one adjacent pair, so the
-    guarded grid covers the output exactly once.
-    """
-    return mx.fast.metal_kernel(
-        name="medsam2_rope_fp32",
-        input_names=["inp", "cosb", "sinb"],
-        output_names=["out"],
-        header="#pragma clang fp contract(off)\n",
-        compile_options={"math_mode": "safe"},
-        source="""
-            uint i = thread_position_in_grid.x;
-            if (i >= TOTAL_PAIRS) return;
-            uint p = i % uint(HALF);
-            uint row = i / uint(HALF);
-            uint lk = row % uint(ROW_LEN);
-            uint j = 2u * i;
-            float real = inp[j];
-            float imag = inp[j + 1];
-            if (lk < uint(ROTATE_ROWS)) {
-                uint c = (lk % uint(TABLE_ROWS)) * uint(HALF) + p;
-                float co = cosb[c];
-                float si = sinb[c];
-                float rec = real * co;
-                float ims = imag * si;
-                float res = real * si;
-                float imc = imag * co;
-                out[j] = rec - ims;
-                out[j + 1] = res + imc;
-            } else {
-                out[j] = real;
-                out[j + 1] = imag;
-            }
-        """,
-    )
-
-
-def _launch_rope(x: array, cos: array, sin: array, rotate_rows: int) -> array:
-    """Rotate ``rotate_rows`` positions per input row; copy the rest through.
-
-    ``rotate_rows`` is measured within one ``ROW_LEN`` input row. The table is
-    indexed modulo its row count, reproducing a materialized ``mx.tile`` for
-    repeated key grids and the identity mapping for query grids.
-    """
-    from mlx.core import gpu
-
-    total_pairs = x.size // 2
-    return _rope_kernel()(
-        inputs=[x, cos, sin],
-        template=[
-            ("HALF", x.shape[-1] // 2),
-            ("ROW_LEN", x.shape[-2]),
-            ("TABLE_ROWS", cos.shape[0]),
-            ("ROTATE_ROWS", rotate_rows),
-            ("TOTAL_PAIRS", total_pairs),
-        ],
-        grid=(total_pairs, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[tuple(x.shape)],
-        output_dtypes=[mx.float32],
-        stream=gpu,
-    )[0]
-
-
-
-def _can_fuse_rope(x: array, cos: array, sin: array, rows: int) -> bool:
-    """Select the bounded FP32 kernel; other inputs retain native MLX semantics."""
-    return (
-        x.ndim >= 2 and 0 < x.size <= 2**31 - 1 and x.shape[-1] % 2 == 0
-        and x.dtype == cos.dtype == sin.dtype == mx.float32
-        and cos.ndim == 2 and cos.shape[0] > 0
-        and cos.shape == sin.shape and cos.shape[1] == x.shape[-1] // 2
-        and 0 < rows <= x.shape[-2] and rows % cos.shape[0] == 0
-    )
-
-
 def apply_rope(x: array, cos: array, sin: array) -> array:
     """Rotate adjacent (real, imaginary) channel pairs; ``x`` is (..., L, D)."""
-    if (
-        x.ndim >= 2 and cos.ndim == 2 and cos.shape[0] == x.shape[-2]
-        and _can_fuse_rope(x, cos, sin, x.shape[-2])
-    ):
-        return _launch_rope(x, cos, sin, x.shape[-2])
-    pairs = mx.reshape(x, (*x.shape[:-1], -1, 2))
-    real, imag = pairs[..., 0], pairs[..., 1]
-    rotated = mx.stack([real * cos - imag * sin, real * sin + imag * cos], axis=-1)
-    return mx.reshape(rotated, x.shape)
+    return _core_apply_rope(x, cos, sin, mx=mx)
 
 
 def apply_rope_keys(k: array, cos: array, sin: array, rows: int) -> array:
-    """Rotate whole spatial grids and copy trailing pointer keys unchanged.
-
-    The attention caller validates ``rows`` against the query grid and exclusion
-    count. FP32 indexes repeated tables modulo their length in one Metal launch;
-    other dtypes retain the native MLX rotation, tile and concatenate sequence.
-    """
-    if _can_fuse_rope(k, cos, sin, rows):
-        return _launch_rope(k, cos, sin, rows)
-    repeats = rows // cos.shape[0]
-    if repeats != 1:
-        cos, sin = mx.tile(cos, (repeats, 1)), mx.tile(sin, (repeats, 1))
-    rotated = apply_rope(k[..., :rows, :], cos, sin)
-    return mx.concatenate([rotated, k[..., rows:, :]], axis=-2) if rows < k.shape[-2] else rotated
-
-
-@lru_cache(maxsize=1)
-def _fill_holes_kernel() -> MetalKernel:
-    """Build the bounded 8-connected hole-fill kernel.
-
-    Each background pixel flood-fills its own component and stops at
-    ``MAX_AREA + 1`` pixels, so a thread visits at most ``MAX_AREA`` pixels and
-    fills only when the whole component fits. A component of at most
-    ``MAX_AREA`` pixels is always discovered completely. Background is tested
-    on the IEEE bit pattern: Metal float comparisons flush subnormals, which
-    would turn a positive subnormal logit into background.
-    """
-    return mx.fast.metal_kernel(
-        name="medsam2_fill_holes_fp32",
-        input_names=["inp"],
-        output_names=["out"],
-        header="""
-            // v <= 0 for +-0 and negative non-NaN values, subnormals included.
-            inline bool medsam2_background(float v) {
-                uint b = as_type<uint>(v);
-                uint mag = b & 0x7fffffffu;
-                return mag == 0u || ((b >> 31) != 0u && mag <= 0x7f800000u);
-            }
-        """,
-        source="""
-            uint i = thread_position_in_grid.x;
-            if (i >= uint(PLANES * H * W)) return;
-            float v = inp[i];
-            if (!medsam2_background(v)) { out[i] = v; return; }
-            uint base = (i / uint(H * W)) * uint(H * W);
-            int qy[MAX_AREA];
-            int qx[MAX_AREA];
-            qy[0] = int((i - base) / uint(W));
-            qx[0] = int((i - base) % uint(W));
-            int count = 1;
-            bool small = true;
-            for (int head = 0; head < count && small; ++head) {
-                int cy = qy[head], cx = qx[head];
-                for (int dy = -1; dy <= 1 && small; ++dy) {
-                    for (int dx = -1; dx <= 1; ++dx) {
-                        int ny = cy + dy, nx = cx + dx;
-                        if ((dy == 0 && dx == 0) || ny < 0 || ny >= H || nx < 0 || nx >= W) {
-                            continue;
-                        }
-                        if (!medsam2_background(inp[base + uint(ny * W + nx)])) continue;
-                        bool seen = false;
-                        for (int k = 0; k < count; ++k) {
-                            if (qy[k] == ny && qx[k] == nx) { seen = true; break; }
-                        }
-                        if (seen) continue;
-                        if (count == MAX_AREA) { small = false; break; }
-                        qy[count] = ny;
-                        qx[count] = nx;
-                        ++count;
-                    }
-                }
-            }
-            out[i] = small ? 0.1f : v;
-        """,
-    )
+    """Rotate whole spatial grids and copy trailing pointer keys unchanged."""
+    return _core_apply_rope_keys(k, cos, sin, rows, mx=mx)
 
 
 def fill_small_holes_fp32(scores: array, max_area: int) -> array:
-    """Fill 8-connected background components of at most ``max_area`` pixels on Metal.
-
-    Background components (score <= 0, 8-connected) of at most ``max_area``
-    pixels become ``0.1``; other values, NaN included, are copied unchanged.
-    The output matches the SciPy host reference bit for bit and avoids a
-    device-to-host round trip inside each tracked frame.
-
-    Raises:
-        ValueError: ``scores`` is not FP32 with at least two dimensions,
-            ``max_area`` is not positive, or the grid exceeds 32-bit indexing.
-    """
-    from mlx.core import gpu
-
-    if scores.dtype != mx.float32 or scores.ndim < 2:
-        raise ValueError("Metal hole filling requires FP32 scores with shape (..., H, W)")
-    if max_area < 1:
-        raise ValueError("Metal hole filling requires a positive max_area")
-    if not 0 < scores.size <= 2**31 - 1:
-        raise ValueError("Metal hole filling requires a nonempty grid under 2**31 elements")
-    height, width = scores.shape[-2:]
-    return _fill_holes_kernel()(
-        inputs=[scores],
-        template=[
-            ("PLANES", math.prod(scores.shape[:-2])),
-            ("H", height), ("W", width), ("MAX_AREA", max_area),
-        ],
-        grid=(scores.size, 1, 1),
-        threadgroup=(256, 1, 1),
-        output_shapes=[tuple(scores.shape)],
-        output_dtypes=[mx.float32],
-        stream=gpu,
-    )[0]
-
+    """Fill 8-connected background components of at most ``max_area`` pixels on Metal."""
+    return _core_fill_small_holes_fp32(scores, max_area, mx=mx)
 
 
 # --- PyTorch-compatible interpolation -------------------------------------------------
 
 
-@lru_cache(maxsize=1)
-def _bilinear_kernel() -> MetalKernel:
-    """Build the four-sample FP32 resize kernel; MLX makes strided inputs contiguous."""
-    return mx.fast.metal_kernel(
-        name="medsam2_bilinear_fp32",
-        input_names=["inp"],
-        output_names=["out"],
-        # Keep the half-pixel multiply and subtraction separately rounded, as in
-        # the coefficient construction below; contraction can move sample coordinates.
-        header="#pragma clang fp contract(off)\n",
-        compile_options={"math_mode": "safe"},
-        source="""
-            uint i = thread_position_in_grid.x;
-            if (i >= PLANES * OH * OW) return;
-            uint ox = i % OW;
-            uint oy = (i / OW) % OH;
-            uint plane = i / (OW * OH);
-            float sy = metal::max(
-                (float(oy) + 0.5f) * (float(H) / float(OH)) - 0.5f, 0.0f);
-            float sx = metal::max(
-                (float(ox) + 0.5f) * (float(W) / float(OW)) - 0.5f, 0.0f);
-            uint y0 = metal::min(uint(metal::floor(sy)), uint(H - 1));
-            uint x0 = metal::min(uint(metal::floor(sx)), uint(W - 1));
-            uint y1 = metal::min(y0 + 1, uint(H - 1));
-            uint x1 = metal::min(x0 + 1, uint(W - 1));
-            float dy = sy - float(y0), dx = sx - float(x0);
-            size_t base = size_t(plane) * H * W;
-            float left = (1.0f - dy) * inp[base + y0 * W + x0]
-                + dy * inp[base + y1 * W + x0];
-            float right = (1.0f - dy) * inp[base + y0 * W + x1]
-                + dy * inp[base + y1 * W + x1];
-            out[i] = (1.0f - dx) * left + dx * right;
-        """,
-    )
-
-
-_RESIZE_HEADER = """#pragma clang fp contract(off)
-inline float medsam2_cubic_wt(int offset, float t) {
-    constexpr float a = -0.75f;
-    if (offset == 0) return ((a + 2.0f) * t - (a + 3.0f)) * t * t + 1.0f;
-    if (offset == 1) {
-        float omt = 1.0f - t;
-        return ((a + 2.0f) * omt - (a + 3.0f)) * omt * omt + 1.0f;
-    }
-    float d = offset < 0 ? (t + 1.0f) : (2.0f - t);
-    return ((a * d - 5.0f * a) * d + 8.0f * a) * d - 4.0f * a;
-}
-inline void medsam2_aa_bounds(
-    uint out_idx, uint in_len, uint out_len,
-    thread int& low, thread int& high, thread float& scale, thread float& center
-) {
-    scale = float(in_len) / float(out_len);
-    center = (float(out_idx) + 0.5f) * scale;
-    low = metal::max(int(center - scale + 0.5f), 0);
-    high = metal::min(int(center + scale + 0.5f), int(in_len));
-}
-"""
-
-
-@lru_cache(maxsize=4)
-def _resize_1d_kernel(mode: str, axis: str) -> MetalKernel:
-    """Build a cached separable 1D gather Metal kernel for ``bicubic`` or ``bilinear_aa``."""
-    is_y = axis == "y"
-    coord = "oy" if is_y else "ox"
-    in_len = "H" if is_y else "W"
-    out_len = "OH" if is_y else "OW"
-    out_w = "W" if is_y else "OW"
-    out_h = "OH"
-    base_expr = (
-        "size_t base = size_t(p) * size_t(H) * size_t(W) + size_t(ox);"
-        if is_y
-        else "size_t base = (size_t(p) * size_t(OH) + size_t(oy)) * size_t(W);"
-    )
-    stride_expr = "size_t(W)" if is_y else "size_t(1)"
-    if mode == "bicubic":
-        body = f"""
-            float real = (float({in_len}) / float({out_len})) * (float({coord}) + 0.5f) - 0.5f;
-            int kbase = int(metal::floor(real));
-            float t = real - float(kbase);
-            float acc = 0.0f;
-            for (int off = -1; off <= 2; ++off) {{
-                int k = metal::clamp(kbase + off, 0, int({in_len}) - 1);
-                acc += medsam2_cubic_wt(off, t) * inp[base + size_t(k) * {stride_expr}];
-            }}
-        """
-    else:
-        body = f"""
-            float acc = 0.0f;
-            if (ANTIALIAS && {in_len} > {out_len}) {{
-                int low, high;
-                float scale, center;
-                medsam2_aa_bounds(
-                    {coord}, uint({in_len}), uint({out_len}), low, high, scale, center
-                );
-                float total = 0.0f;
-                for (int k = low; k < high; ++k) {{
-                    float d = metal::abs((float(k) - center + 0.5f) / scale);
-                    float wt = d < 1.0f ? (1.0f - d) : 0.0f;
-                    total += wt;
-                    acc += wt * inp[base + size_t(k) * {stride_expr}];
-                }}
-                acc = total != 0.0f ? acc / total : 0.0f;
-            }} else {{
-                float ratio = float({in_len}) / float({out_len});
-                float s = metal::max((float({coord}) + 0.5f) * ratio - 0.5f, 0.0f);
-                uint k0 = metal::min(uint(metal::floor(s)), uint({in_len} - 1));
-                uint k1 = metal::min(k0 + 1u, uint({in_len} - 1));
-                float d = s - float(k0);
-                acc = (1.0f - d) * inp[base + size_t(k0) * {stride_expr}]
-                    + d * inp[base + size_t(k1) * {stride_expr}];
-            }}
-        """
-    source = f"""
-        uint ox = thread_position_in_grid.x;
-        uint oy = thread_position_in_grid.y;
-        uint p = thread_position_in_grid.z;
-        if (ox >= uint({out_w}) || oy >= uint({out_h}) || p >= uint(PLANES)) return;
-        {base_expr}
-        {body}
-        out[(size_t(p) * size_t({out_h}) + size_t(oy)) * size_t({out_w}) + size_t(ox)] = acc;
-    """
-    return mx.fast.metal_kernel(
-        name=f"medsam2_{mode}_{axis}_fp32",
-        input_names=["inp"],
-        output_names=["out"],
-        header=_RESIZE_HEADER,
-        compile_options={"math_mode": "safe"},
-        source=source,
-    )
-
-
-def _separable_resize(
-    x: array, size: tuple[int, int], *, mode: str, antialias: bool = True
-) -> array:
-    """Run separable 1D Metal gather passes along H then W, skipping unchanged axes."""
-    height, width = x.shape[-2:]
-    out_height, out_width = size
-    planes = math.prod(x.shape[:-2])
-    cur = x if x.dtype == mx.float32 else x.astype(mx.float32)
-    extra = [("ANTIALIAS", antialias)] if mode == "bilinear_aa" else []
-    if out_height != height:
-        tg_x = min(32, width)
-        tg_y = min(256 // tg_x, out_height)
-        cur = _resize_1d_kernel(mode, "y")(
-            inputs=[cur],
-            template=[("PLANES", planes), ("H", height), ("W", width), ("OH", out_height), *extra],
-            grid=(width, out_height, planes),
-            threadgroup=(tg_x, tg_y, 1),
-            output_shapes=[(*x.shape[:-2], out_height, width)],
-            output_dtypes=[mx.float32],
-        )[0]
-    if out_width != width:
-        tg_x = min(32, out_width)
-        tg_y = min(256 // tg_x, out_height)
-        cur = _resize_1d_kernel(mode, "x")(
-            inputs=[cur],
-            template=[
-                ("PLANES", planes),
-                ("OH", out_height),
-                ("W", width),
-                ("OW", out_width),
-                *extra,
-            ],
-            grid=(out_width, out_height, planes),
-            threadgroup=(tg_x, tg_y, 1),
-            output_shapes=[(*x.shape[:-2], out_height, out_width)],
-            output_dtypes=[mx.float32],
-        )[0]
-    return cur
-
-
 def interpolate_bilinear(x: array, size: tuple[int, int], *, antialias: bool = False) -> array:
     """``F.interpolate(x, size, mode="bilinear", align_corners=False)`` on NCHW.
 
-    ``size`` is (height, width); any leading shape is preserved. Non-antialiased
-    and upsampled FP32 inputs use a single-pass four-sample Metal kernel; antialiased
-    downsampling uses separable 1D Metal gather. An unchanged size returns ``x`` itself.
+    Always returns float32, including when ``size`` already matches ``x.shape[-2:]``.
     """
-    height, width = x.shape[-2:]
-    if (height, width) == tuple(size):
-        return x
-    out_height, out_width = size
-    if out_height < 0 or out_width < 0:
-        raise ValueError(f"Interpolation target size must be non-negative, got {size}")
-    shape = (*x.shape[:-2], out_height, out_width)
-    if x.size == 0 or out_height == 0 or out_width == 0:
-        return mx.zeros(shape, dtype=mx.float32)
-    output_size = math.prod(shape)
-    fp32 = x if x.dtype == mx.float32 else x.astype(mx.float32)
-    if (not antialias or (out_height >= height and out_width >= width)) and max(
-        fp32.size, output_size
-    ) <= 2**31 - 1:
-        return _bilinear_kernel()(
-            inputs=[fp32],
-            template=[
-                ("PLANES", math.prod(fp32.shape[:-2])),
-                ("H", height), ("W", width), ("OH", out_height), ("OW", out_width),
-            ],
-            grid=(output_size, 1, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[shape],
-            output_dtypes=[mx.float32],
-        )[0]
-    return _separable_resize(fp32, size, mode="bilinear_aa", antialias=antialias)
+    out = _core_interpolate_bilinear(x, size, antialias=antialias, mx=mx)
+    return out if out.dtype == mx.float32 else out.astype(mx.float32)
 
 
 def interpolate_bicubic(x: array, size: tuple[int, int]) -> array:
     """``F.interpolate(x, size, mode="bicubic", align_corners=False)`` on NCHW."""
-    height, width = x.shape[-2:]
-    if (height, width) == tuple(size):
-        return x if x.dtype == mx.float32 else x.astype(mx.float32)
-    out_height, out_width = size
-    if out_height < 0 or out_width < 0:
-        raise ValueError(f"Interpolation target size must be non-negative, got {size}")
-    shape = (*x.shape[:-2], out_height, out_width)
-    if x.size == 0 or out_height == 0 or out_width == 0:
-        return mx.zeros(shape, dtype=mx.float32)
-    return _separable_resize(x, size, mode="bicubic")
+    return _core_interpolate_bicubic(x, size, mx=mx)
 
 
 def upsample_nearest2x(x: array) -> array:

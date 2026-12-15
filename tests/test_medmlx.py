@@ -12,18 +12,19 @@ from pathlib import Path
 from typing import cast
 
 import medmlx_core.weights as core_weights
-import nibabel as _nib
+import nibabel as nib
 import numpy as np
 import pytest
 from medmlx_core.errors import AssetNotReadyError, InvalidInputError
 from medmlx_core.outputs import validate_outputs
 from medmlx_core.testing import assert_provider_outputs
+from nibabel.nifti1 import Nifti1Image
+from nibabel.nifti2 import Nifti2Image
 from PIL import Image
 
 from medsam2_mlx import medmlx
 from medsam2_mlx._types import (
     HostArray,
-    NiftiRuntime,
     NumericArray,
     PromptedRunArguments,
     RunnerArguments,
@@ -42,8 +43,6 @@ from tests.runner_cases import (
     write_seeded_weights,
     write_volume,
 )
-
-nib: NiftiRuntime = cast(NiftiRuntime, _nib)
 
 
 @pytest.fixture(scope="module")
@@ -106,7 +105,10 @@ def _check_outputs(
     assert ("preview" in artifacts) == ("preview" in outputs)
     source = nib.load(volume)
     labels = nib.load(outputs["mask"])
+    assert isinstance(source, (Nifti1Image, Nifti2Image))
+    assert isinstance(labels, (Nifti1Image, Nifti2Image))
     assert labels.shape == source.shape
+    assert source.affine is not None and labels.affine is not None
     assert np.array_equal(labels.affine, source.affine)
     assert labels.get_data_dtype() == np.uint16
     data = np.asanyarray(labels.dataobj)
@@ -145,7 +147,7 @@ def test_scaled_nifti_preserves_file_order_and_reader_rounding(
     """Check a partial final block and values outside float32's exact integer range."""
     path = tmp_path / f"scaled{suffix}"
     values = np.arange(17 * 256 * 257, dtype=dtype).reshape(17, 256, 257) + 2**24
-    image = nib.Nifti1Image(values, np.eye(4))
+    image = Nifti1Image(values, np.eye(4))
     image.header.set_slope_inter(0.75, -1.25)
     nib.save(image, path)
     out_type = np.float64 if dtype is np.float64 else np.float32
@@ -486,3 +488,22 @@ def test_stop_after_empty_ends_tracking_after_consecutive_empty_frames(
     results = session.propagate(stop_after_empty=stop)
     assert predictor.produced == produced
     assert [result.frame_idx for result in results] == list(range(produced))
+
+
+def test_uppercase_nifti_and_npz_spacing_validation(tmp_path: Path) -> None:
+    """Case-insensitive NIfTI suffixes load; invalid or oversized NPZ spacing is rejected."""
+    upper_path = tmp_path / "SCAN.NII.GZ"
+    nib.save(nib.Nifti1Image(np.zeros((4, 4, 2), dtype=np.int16), np.eye(4)), upper_path)
+    _, stack = medmlx.load_image_stack(upper_path)
+    assert stack.shape == (2, 4, 4)
+
+    for bad_spacing in (
+        np.array([1.0, 1.0, 2.0, 3.0], dtype=np.float32),
+        np.array([1.0, 0.0, 2.0], dtype=np.float32),
+        np.array([1.0, float("nan"), 2.0], dtype=np.float32),
+        np.array([True, True, True]),
+    ):
+        npz_path = tmp_path / "bad.npz"
+        np.savez(npz_path, imgs=np.zeros((2, 4, 4), dtype=np.uint8), spacing=bad_spacing)
+        with pytest.raises(InvalidInputError, match="spacing"):
+            medmlx.load_npz_stack(npz_path)

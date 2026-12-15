@@ -25,9 +25,11 @@ from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.prompts import medsam2_prompt_payload
 from medmlx_core.volumes import save_nifti
 from medmlx_core.weights import weights_file, weights_revision
+from nibabel.nifti2 import Nifti2Image
 
 from medsam2_mlx._inputs import (
     FRAME_SUFFIXES,
+    NiftiImage,
     PreparedStack,
     ensure_uint8_stack,
     is_nifti,
@@ -44,8 +46,6 @@ from medsam2_mlx._inputs import (
 from medsam2_mlx._types import (
     BoolArray,
     HostArray,
-    NiftiConstructor,
-    NiftiImage,
     NumericArray,
     RunnerPredictor,
     RunnerResult,
@@ -790,8 +790,13 @@ def run(
         raise ModelExecutionError(f"medsam2 failed during execution: {error}") from error
 
     labels = mask_volume.reshape(source.shape[::-1]).T
-    image = cast(NiftiConstructor, source.__class__)(labels, None, header=source.header)
+    image: NiftiImage = (
+        Nifti2Image(labels, None, header=source.header)
+        if isinstance(source, Nifti2Image)
+        else source.__class__(labels, None, header=source.header)
+    )
     image.set_data_dtype(np.uint16)
+    image.header.set_slope_inter(None, None)
     writes: dict[Path, Callable[[Path], object]] = {
         mask_output: lambda path: save_nifti(image, path)
     }

@@ -12,13 +12,13 @@ if TYPE_CHECKING:
     from medsam2_mlx._types import (
         BoxCoordinates,
         HostArray,
-        NiftiRuntime,
         Propagation,
     )
 
 import os
+import sys
 from pathlib import Path
-from typing import NotRequired, TypedDict, cast
+from typing import NotRequired, TypedDict
 
 import numpy as np
 
@@ -49,10 +49,15 @@ WEIGHT_SEED = 2026
 
 
 def reference_path(name: str) -> Path:
-    """Find regenerated reference arrays outside the repository."""
+    """Find regenerated reference arrays outside the repository, skipping under pytest if absent."""
     default = Path(__file__).resolve().parents[1] / "work" / "real-reference"
     directory = os.environ.get("MEDMLX_TEST_REFERENCES", str(default))
-    return Path(directory) / name
+    path = Path(directory) / name
+    if not path.is_file() and "pytest" in sys.modules:
+        import pytest
+
+        pytest.skip(f"Missing external reference fixture {path}; set MEDMLX_TEST_REFERENCES")
+    return path
 
 
 # Case dimensions are in NIfTI voxel order; optional scaling tests NIfTI decoding.
@@ -71,46 +76,52 @@ VOLUMES: dict[str, tuple[tuple[int, ...], str, tuple[float, float] | None, bool]
 
 def write_volume(directory: Path, name: str) -> Path:
     """Write a real CT or chest X-ray crop in the case's NIfTI representation."""
-    import nibabel as nib_runtime
+    import nibabel as nib
+    from nibabel.nifti1 import Nifti1Image
+    from nibabel.nifti2 import Nifti2Image
     from PIL import Image
 
-    from tests.reference_cases import test_data_file
+    from tests.reference_cases import require_test_data_file
 
-    nib = cast("NiftiRuntime", nib_runtime)
     shape, dtype, scaling, qform_only = VOLUMES[name]
     if name == "slice2d":
-        with Image.open(test_data_file("MEDMLX_TEST_XRAY", "chest_xray.jpg")) as image:
+        with Image.open(require_test_data_file("MEDMLX_TEST_XRAY", "chest_xray.jpg")) as image:
             data = np.asarray(image.convert("L"))[200 : 200 + shape[1], 200 : 200 + shape[0]].T
         affine = np.eye(4)
     else:
-        image = nib.load(test_data_file("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
+        loaded = nib.load(require_test_data_file("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
+        assert isinstance(loaded, (Nifti1Image, Nifti2Image))
         start = (0, 0, 40) if name == "constant" else (150, 250, 40)
-        data = np.asanyarray(image.dataobj)[
-            start[0] : start[0] + shape[0],
-            start[1] : start[1] + shape[1],
-            start[2] : start[2] + shape[2],
-        ]
-        affine = np.asarray(image.affine, dtype=np.float64).copy()
+        data = np.asarray(
+            np.asanyarray(loaded.dataobj)[
+                start[0] : start[0] + shape[0],
+                start[1] : start[1] + shape[1],
+                start[2] : start[2] + shape[2],
+            ],
+            dtype=np.float64,
+        )
+        assert loaded.affine is not None
+        affine = np.asarray(loaded.affine, dtype=np.float64).copy()
         affine[:3, 3] += affine[:3, :3] @ np.asarray(start)
     if data.shape != shape:
         raise ValueError(f"{name} crop has shape {data.shape}, expected {shape}")
     if name == "constant" and np.ptp(data) != 0:
-        raise ValueError("The constant case requires the HCC_063 air crop")
+        raise ValueError("The constant case requires the air crop")
     if dtype == "uint8":
         data = np.clip((data.astype(np.float32) + 200) * 255 / 500, 0, 255)
     elif scaling is not None:
         data = (data.astype(np.float64) - scaling[1]) / scaling[0]
         if dtype == "int16":
             data = np.rint(data)
-    image = nib.Nifti1Image(data.astype(dtype), affine)
+    out_image = Nifti1Image(data.astype(dtype), affine)
     if scaling is not None:
-        image.header.set_slope_inter(*scaling)
+        out_image.header.set_slope_inter(*scaling)
     if qform_only:
-        image.set_qform(image.affine, code=1)
-        image.set_sform(None, code=0)
+        out_image.set_qform(out_image.affine, code=1)
+        out_image.set_sform(None, code=0)
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{name}.nii.gz"
-    nib.save(image, path)
+    nib.save(out_image, path)
     return path
 
 
@@ -123,19 +134,19 @@ def write_mask(
     region: tuple[slice, slice],
 ) -> Path:
     """Write a mask NIfTI on ``like``'s grid with ``region`` (y, x) set on ``frame_idx``."""
-
     import nibabel as nib
-
-    nib = cast("NiftiRuntime", nib)
+    from nibabel.nifti1 import Nifti1Image
+    from nibabel.nifti2 import Nifti2Image
 
     source = nib.load(like)
+    assert isinstance(source, (Nifti1Image, Nifti2Image))
     zyx = source.shape[::-1]
     mask_zyx = np.zeros(zyx, dtype=np.uint8)
     if len(zyx) == 2:
         mask_zyx[region] = 1
     else:
         mask_zyx[frame_idx][region] = 1
-    image = nib.Nifti1Image(mask_zyx.T, None, header=source.header)
+    image = Nifti1Image(mask_zyx.T, None, header=source.header)
     image.set_data_dtype("uint8")
     image.header.set_slope_inter(1.0, 0.0)
     path = directory / f"{name}.nii.gz"

@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from medsam2_mlx._types import FloatArray, HostArray
 
 import os
+import sys
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Literal, Protocol, TypedDict, cast
@@ -28,6 +29,16 @@ def test_data_file(env_var: str, filename: str) -> Path:
     """Resolve an external test fixture path from ``env_var`` or ``~/.cache/medmlx/test-data``."""
     default = Path.home() / ".cache" / "medmlx" / "test-data" / filename
     return Path(os.environ.get(env_var, str(default)))
+
+
+def require_test_data_file(env_var: str, filename: str) -> Path:
+    """Return an external fixture file, skipping under pytest when absent."""
+    path = test_data_file(env_var, filename)
+    if not path.is_file() and "pytest" in sys.modules:
+        import pytest
+
+        pytest.skip(f"Missing external test fixture {path}; set {env_var}")
+    return path
 
 
 # A reduced sam2.1_hiera_t512 graph: 64 px images, 4x4 top-level features, Hiera
@@ -78,16 +89,15 @@ VIDEO_WIDTH = 23
 
 
 def video_frames() -> FloatArray:
-    """Prepare six consecutive HCC-TACE CT slices for the reduced graph."""
-    import nibabel as nib_runtime
+    """Prepare six consecutive contrast CT slices for the reduced graph."""
+    import nibabel as nib
+    from nibabel.nifti1 import Nifti1Image
+    from nibabel.nifti2 import Nifti2Image
     from PIL import Image
 
-    from medsam2_mlx._types import NiftiRuntime
-
-    image = cast(NiftiRuntime, nib_runtime).load(
-        test_data_file("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz")
-    )
-    volume = np.asarray(image.dataobj, dtype=np.float32)
+    loaded = nib.load(require_test_data_file("MEDMLX_TEST_CT", "hcc_063_ct.nii.gz"))
+    assert isinstance(loaded, (Nifti1Image, Nifti2Image))
+    volume = np.asarray(loaded.dataobj, dtype=np.float32)
     crop = volume[150:150 + VIDEO_WIDTH, 250:250 + VIDEO_HEIGHT, 40:40 + VIDEO_FRAMES]
     stack = np.transpose(crop, (2, 1, 0))
     if stack.shape != (VIDEO_FRAMES, VIDEO_HEIGHT, VIDEO_WIDTH):

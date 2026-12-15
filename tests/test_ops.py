@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
@@ -21,6 +22,7 @@ from tests.real_images import xray_planes
 from tests.reference_types import FloatArray, TorchRuntime
 
 if TYPE_CHECKING:
+    from mlx.core import array
     from torch import Tensor
 
 
@@ -85,6 +87,7 @@ def test_pointwise_convolution_padding_matches_torch(padding: int) -> None:
         ((13, 17), (31, 29), np.float32),
         # Low-precision mask values retain the existing FP32 coefficient promotion.
         ((1, 2, 7, 9), (17, 11), np.float16),
+        ((1, 2, 9, 7), (9, 7), np.float16),
     ],
 )
 def test_bilinear_geometry_and_strided_planes_match_torch(
@@ -180,3 +183,38 @@ def test_fill_small_holes_fp32_matches_reference_across_strided_and_special_plan
     np.testing.assert_array_equal(np.isnan(actual), np.isnan(expected))
     valid = ~np.isnan(expected)
     np.testing.assert_array_equal(actual[valid], expected[valid])
+
+
+def test_conv2d_caches_nhwc_transpose_and_invalidates_on_weight_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Conv2d.nhwc avoids re-transposing unchanged weights and keeps parameters clean."""
+    from medsam2_mlx import _ops
+
+    conv = Conv2d(4, 6, kernel_size=3, padding=1)
+    assert set(conv.parameters()) == {"weight", "bias"}
+
+    transposes = 0
+    real_transpose = cast("Callable[[array, tuple[int, ...]], array]", _ops.mx.transpose)
+
+    def spy_transpose(arr: array, axes: tuple[int, ...]) -> array:
+        nonlocal transposes
+        transposes += 1
+        return real_transpose(arr, axes)
+
+    monkeypatch.setattr(_ops.mx, "transpose", spy_transpose)
+    x = mx.ones((1, 8, 8, 4), dtype=mx.float32)
+    y1 = conv.nhwc(x)
+    y2 = conv.nhwc(x)
+    mx.eval(y1, y2)
+    assert transposes == 1
+    arr1 = cast(FloatArray, np.asarray(y1))
+    arr2 = cast(FloatArray, np.asarray(y2))
+    np.testing.assert_allclose(arr1, arr2, atol=1e-6)
+
+    conv.weight = mx.ones_like(conv.weight) * 0.25
+    y3 = conv.nhwc(x)
+    mx.eval(y3)
+    assert transposes == 2
+    arr3 = cast(FloatArray, np.asarray(y3))
+    assert not np.allclose(arr1, arr3)

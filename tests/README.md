@@ -1,12 +1,12 @@
 # Runner test data
 
-The real-image tests use these paths by default; the environment variables
-override them:
+The real-image tests use these optional paths via environment variables and skip
+when a fixture is missing:
 
-- `MEDMLX_TEST_CT`: `~/.cache/medmlx/test-data/hcc_063_ct.nii.gz`, the converted
-  HCC-TACE-Seg HCC_063 contrast CT.
-- `MEDMLX_TEST_XRAY`: `~/.cache/medmlx/test-data/chest_xray.jpg`, the normal PA
-  chest radiograph from Wikimedia Commons.
+- `MEDMLX_TEST_CT`: contrast CT NIfTI volume (defaults to
+  `~/.cache/medmlx/test-data/<ct_volume>.nii.gz`).
+- `MEDMLX_TEST_XRAY`: normal PA chest radiograph (defaults to
+  `~/.cache/medmlx/test-data/chest_xray.jpg`).
 - `MEDMLX_TEST_REFERENCES`: `work/real-reference`, containing the regenerated
   `runner_reference.npz`, `runner_run.npz`, and `reference_small.npz`.
 
