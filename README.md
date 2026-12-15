@@ -14,7 +14,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 
 <a href="https://medmlx.org/models/medsam2-mlx/"><img src="https://raw.githubusercontent.com/MedMLX/medsam2-mlx/main/docs/showcase.png" alt="A lung nodule mask from one box prompt, propagated 5 mm above and below the prompted slice" width="100%"></a>
 
-<sub>One box prompt on a [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0, propagated through the nodule.</sub>
+<sub>A box marks the nodule on the center slice. The outer slices show masks 5 mm above and below it. [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
 [Model guide](https://medmlx.org/models/medsam2-mlx/) · [Weights](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx) · [Original model](https://github.com/bowang-lab/MedSAM2)
 
@@ -35,6 +35,8 @@ uv venv --python 3.13
 source .venv/bin/activate
 uv pip install "medsam2-mlx>=0.5.1"
 ```
+
+The `frame_cache_bytes` and `frame_batch_size` options require the [development version](https://github.com/MedMLX/medsam2-mlx/tree/dev).
 
 ## Run
 
