@@ -165,7 +165,7 @@ masks = {frame_idx: logits > 0 for frame_idx, ids, logits in predictor.propagate
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
+uv tool install --python 3.13 "medmlx[all,mcp]"
 medmlx describe medsam2
 ```
 
