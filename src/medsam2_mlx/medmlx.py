@@ -91,6 +91,7 @@ MODEL: ModelDeclaration = {
     "label": "MedSAM2",
     "task": "segmentation",
     "run": "medsam2_mlx.medmlx:run",
+    "validate_arguments": "medsam2_mlx.medmlx:validate_arguments",
     "cohort": "medsam2_mlx.medmlx:load_model",
     # Measured MLX peak for one box tracked through 21 slices of a 512x512x147 CT.
     "peak_memory_gb": 1.3,
@@ -481,7 +482,19 @@ class _PromptRequest:
     normalize_coords: bool
 
 
-def _parse_prompt_entry(entry: Mapping[str, object], *, default_frame_idx: int) -> _PromptRequest:
+def _parse_prompt_path(value: object, *, resolve: bool, label: str) -> Path | None:
+    """Validate an optional prompt mask path, resolving it only when executing."""
+    if value is None:
+        return None
+    if not isinstance(value, str | Path):
+        raise InvalidInputError(f"MedSAM2 {label} must be a path")
+    path = Path(value)
+    return path.expanduser().resolve() if resolve else path
+
+
+def _parse_prompt_entry(
+    entry: Mapping[str, object], *, default_frame_idx: int, resolve_paths: bool = True
+) -> _PromptRequest:
     """Validate one ``prompts`` mapping; ``obj_id`` is required and ``frame_index`` defaults."""
     unknown = sorted(set(entry) - _PROMPT_ENTRY_KEYS)
     if unknown:
@@ -499,10 +512,11 @@ def _parse_prompt_entry(entry: Mapping[str, object], *, default_frame_idx: int) 
     points_xy = () if raw_points is None else _points(raw_points)
     raw_labels = entry.get("point_labels")
     point_labels = () if raw_labels is None else _point_labels(raw_labels)
-    raw_mask = entry.get("prompt_mask_path")
-    if raw_mask is not None and not isinstance(raw_mask, str | Path):
-        raise InvalidInputError("MedSAM2 prompts entry prompt_mask_path must be a path")
-    prompt_mask_path = None if raw_mask is None else Path(raw_mask).expanduser().resolve()
+    prompt_mask_path = _parse_prompt_path(
+        entry.get("prompt_mask_path"),
+        resolve=resolve_paths,
+        label="prompts entry prompt_mask_path",
+    )
     if prompt_mask_path is not None and (box is not None or points_xy):
         raise InvalidInputError(
             "MedSAM2 prompts entry prompt_mask_path cannot combine with "
@@ -571,6 +585,7 @@ def _parse_requests(
     prompt_mask_path: str | Path | None,
     frame_index: int,
     obj_id: int,
+    resolve_paths: bool = True,
 ) -> list[_PromptRequest]:
     """Parse either the multi-object ``prompts`` sequence or single-object prompt arguments."""
     if prompts is not None:
@@ -597,7 +612,11 @@ def _parse_requests(
             if not isinstance(entry, Mapping):
                 raise InvalidInputError("MedSAM2 each prompts entry must be a mapping")
             parsed.append(
-                _parse_prompt_entry(cast(Mapping[str, object], entry), default_frame_idx=0)
+                _parse_prompt_entry(
+                    cast(Mapping[str, object], entry),
+                    default_frame_idx=0,
+                    resolve_paths=resolve_paths,
+                )
             )
         return parsed
     if prompt_mask_path is not None and (
@@ -618,13 +637,31 @@ def _parse_requests(
             box=None if box_xyxy_pixels is None else _box(box_xyxy_pixels),
             points_xy=() if points_xy_pixels is None else _points(points_xy_pixels),
             point_labels=() if point_labels is None else _point_labels(point_labels),
-            prompt_mask_path=(
-                None if prompt_mask_path is None else Path(prompt_mask_path).expanduser().resolve()
+            prompt_mask_path=_parse_prompt_path(
+                prompt_mask_path, resolve=resolve_paths, label="prompt_mask_path"
             ),
             clear_old_points=True,
             normalize_coords=True,
         )
     ]
+
+
+def _validate_request_group(
+    requests: list[_PromptRequest],
+    *,
+    propagation: Literal["none", "forward", "reverse", "both"],
+) -> list[int]:
+    """Validate object ID bounds/uniqueness and shared frame index when propagating."""
+    object_ids = [request.obj_id for request in requests]
+    if any(not 1 <= item_id <= 65535 for item_id in object_ids):
+        raise InvalidInputError("MedSAM2 output obj_id values must fit in uint16 (1..65535)")
+    if len(set(object_ids)) != len(object_ids):
+        raise InvalidInputError("MedSAM2 prompts obj_id values must be unique")
+    if propagation != "none" and len({request.frame_idx for request in requests}) > 1:
+        raise InvalidInputError(
+            "MedSAM2 propagation requires every prompt to share the same frame_index"
+        )
+    return object_ids
 
 
 def _build_prompts(
@@ -637,15 +674,7 @@ def _build_prompts(
     requested_range: tuple[int, int] | None,
 ) -> tuple[tuple[MedSAM2Prompt, ...], list[int], Path | None]:
     """Validate object IDs, frame indices, and optional seed masks."""
-    object_ids = [request.obj_id for request in requests]
-    if any(not 1 <= item_id <= 65535 for item_id in object_ids):
-        raise InvalidInputError("MedSAM2 output obj_id values must fit in uint16 (1..65535)")
-    if len(set(object_ids)) != len(object_ids):
-        raise InvalidInputError("MedSAM2 prompts obj_id values must be unique")
-    if propagation != "none" and len({request.frame_idx for request in requests}) > 1:
-        raise InvalidInputError(
-            "MedSAM2 propagation requires every prompt to share the same frame_index"
-        )
+    object_ids = _validate_request_group(requests, propagation=propagation)
     prompt_list: list[MedSAM2Prompt] = []
     single_prompt_mask_path: Path | None = None
     for request in requests:
@@ -942,6 +971,105 @@ class _Case:
     stop_after_empty: int | None
 
 
+def _check_tracking_options(
+    *,
+    propagation: Literal["none", "forward", "reverse", "both"],
+    slice_range: Sequence[int] | None,
+    stop_after_empty: int | None,
+    hu_window: Sequence[float] | None,
+) -> tuple[tuple[int, int] | None, tuple[float, float] | None]:
+    """Validate propagation mode, slice range syntax, early stopping, and HU window."""
+    if propagation not in PROPAGATION_MODES:
+        raise InvalidInputError(
+            f"MedSAM2 propagation must be one of {', '.join(PROPAGATION_MODES)}, "
+            f"got {propagation!r}"
+        )
+    requested_range = _slice_range(slice_range)
+    if stop_after_empty is not None and _require_int("stop_after_empty", stop_after_empty) < 1:
+        raise InvalidInputError(
+            f"MedSAM2 stop_after_empty must be a positive integer, got {stop_after_empty!r}"
+        )
+    window = _hu_window(hu_window)
+    return requested_range, window
+
+
+def validate_arguments(
+    *,
+    image_path: PathLike,
+    weights_path: PathLike | None = None,
+    checkpoint: str = CHECKPOINT_NAME,
+    box_xyxy_pixels: Sequence[float] | None = None,
+    points_xy_pixels: Sequence[Sequence[float]] | None = None,
+    point_labels: Sequence[int] | None = None,
+    prompt_mask_path: str | Path | None = None,
+    frame_index: int = 0,
+    obj_id: int = 1,
+    prompts: Sequence[Mapping[str, object]] | None = None,
+    hu_window: Sequence[float] | None = None,
+    propagation: Literal["none", "forward", "reverse", "both"] = "none",
+    slice_range: Sequence[int] | None = None,
+    stop_after_empty: int | None = 8,
+    apply_postprocessing: bool = True,
+    frame_batch_size: int = 1,
+    frame_cache_bytes: int | None = None,
+    precision: Precision = "source-fp32",
+    **_: object,
+) -> None:
+    """Validate bound MedSAM2 arguments without reading files or loading MLX."""
+    parse_precision(precision)
+    _check_frames(frame_batch_size, frame_cache_bytes)
+    _check_checkpoint(weights_path, checkpoint, apply_postprocessing)
+    requested_range, window = _check_tracking_options(
+        propagation=propagation,
+        slice_range=slice_range,
+        stop_after_empty=stop_after_empty,
+        hu_window=hu_window,
+    )
+    if not isinstance(cast(object, image_path), str | Path):
+        raise InvalidInputError("MedSAM2 image_path must be a path")
+    if window is not None and Path(image_path).suffix.lower() == ".npz":
+        raise InvalidInputError(
+            "MedSAM2 hu_window does not apply to NPZ input already scaled to [0, 255]"
+        )
+    requests = _parse_requests(
+        prompts=prompts,
+        box_xyxy_pixels=box_xyxy_pixels,
+        points_xy_pixels=points_xy_pixels,
+        point_labels=point_labels,
+        prompt_mask_path=prompt_mask_path,
+        frame_index=frame_index,
+        obj_id=obj_id,
+        resolve_paths=False,
+    )
+    _validate_request_group(requests, propagation=propagation)
+    for request in requests:
+        if request.frame_idx < 0:
+            raise InvalidInputError("MedSAM2 prompt frame must be nonnegative")
+        if request.prompt_mask_path is None:
+            MedSAM2Prompt(
+                box_xyxy=request.box,
+                points_xy=request.points_xy,
+                point_labels=request.point_labels,
+                mask=None,
+                frame_idx=request.frame_idx,
+                obj_id=request.obj_id,
+                clear_old_points=request.clear_old_points,
+                normalize_coords=request.normalize_coords,
+            )
+        elif request.point_labels:
+            raise InvalidInputError("MedSAM2 prompt_mask_path cannot combine with point_labels")
+    if requested_range is not None:
+        if len(requested_range) != 2:
+            raise InvalidInputError("MedSAM2 slice_range must contain exactly (start, end)")
+        if any(type(value) is not int for value in requested_range):
+            raise InvalidInputError("MedSAM2 slice_range values must be integer indices")
+        start, end = requested_range
+        if start < 0 or start > end:
+            raise InvalidInputError("MedSAM2 slice_range must be nonnegative and ordered")
+        if any(request.frame_idx < start or request.frame_idx > end for request in requests):
+            raise InvalidInputError("MedSAM2 slice_range must include every prompt frame")
+
+
 def _check_case(
     *,
     image_path: PathLike,
@@ -960,17 +1088,12 @@ def _check_case(
     overwrite: bool,
 ) -> _Case:
     """Check one image's arguments, read it and build its prompts."""
-    if propagation not in PROPAGATION_MODES:
-        raise InvalidInputError(
-            f"MedSAM2 propagation must be one of {', '.join(PROPAGATION_MODES)}, "
-            f"got {propagation!r}"
-        )
-    requested_range = _slice_range(slice_range)
-    if stop_after_empty is not None and _require_int("stop_after_empty", stop_after_empty) < 1:
-        raise InvalidInputError(
-            f"MedSAM2 stop_after_empty must be a positive integer, got {stop_after_empty!r}"
-        )
-    window = _hu_window(hu_window)
+    requested_range, window = _check_tracking_options(
+        propagation=propagation,
+        slice_range=slice_range,
+        stop_after_empty=stop_after_empty,
+        hu_window=hu_window,
+    )
 
     source_path = Path(image_path).expanduser().resolve()
     if not source_path.exists():
