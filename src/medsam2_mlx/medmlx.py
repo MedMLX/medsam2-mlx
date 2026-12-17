@@ -8,6 +8,7 @@ NPZ and frame-folder inputs use a synthetic grid.
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -763,7 +764,7 @@ def run(
         stop_after_empty=stop_after_empty,
         overwrite=overwrite,
     )
-    prepare_runtime(parsed_precision)
+    mx = prepare_runtime(parsed_precision)
     weights = weights_file("medsam2", weights_path, checkpoint)
     _require_distinct_outputs((case.mask_output, case.preview_output), (weights,))
     runtime = MedSAM2RuntimeConfig(
@@ -773,7 +774,14 @@ def run(
         frame_cache_bytes=frame_cache_bytes,
         precision=parsed_precision,
     )
-    return _segment(case, _build_predictor(runtime, weights), runtime, weights)
+    predictor: RunnerPredictor[SessionState] | None = None
+    try:
+        predictor = _build_predictor(runtime, weights)
+        return _segment(case, predictor, runtime, weights)
+    finally:
+        predictor = None
+        gc.collect()
+        mx.clear_cache()
 
 
 class LoadedMedSAM2:
