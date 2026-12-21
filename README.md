@@ -16,7 +16,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 
 <sub>A box marks the nodule on the center slice. The outer slices show masks 5 mm above and below it. [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/medsam2-mlx/) · [Weights](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx) · [Original model](https://github.com/bowang-lab/MedSAM2)
+[Model guide](https://medmlx.org/models/medsam2-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx) · [Original model](https://github.com/bowang-lab/MedSAM2)
 
 </div>
 
