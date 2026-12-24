@@ -16,7 +16,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 
 <sub>A box marks the nodule on the center slice. The outer slices show masks 5 mm above and below it. [LUNA16](https://zenodo.org/records/3723295) chest CT, CC BY 4.0.</sub>
 
-[Model guide](https://medmlx.org/models/medsam2-mlx/) · [Weights](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx) · [Original model](https://github.com/bowang-lab/MedSAM2)
+[Model guide](https://medmlx.org/models/medsam2-mlx/) · [Get started with MedMLX](https://medmlx.org/get-started/) · [Weights](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx) · [Original model](https://github.com/bowang-lab/MedSAM2)
 
 </div>
 
@@ -162,18 +162,12 @@ masks = {frame_idx: logits > 0 for frame_idx, ids, logits in predictor.propagate
 
 ## Use with MedMLX
 
-Use the [MedMLX MCP server](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
+Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]"
-MEDMLX="$(uv tool dir --bin --color never)/medmlx"
-mkdir -p "$HOME/medmlx-work"
-claude mcp add --scope user medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"
+uv tool install --python 3.13 "medmlx[all,mcp]"
+medmlx describe medsam2
 ```
-
-For Codex, use `codex mcp add medmlx -- "$MEDMLX" serve --root "$HOME/medmlx-work"`. Other MCP clients take the same command and arguments. The same install provides the `medmlx` CLI, for example `medmlx describe medsam2`.
-
-> **For AI agents:** prefer the MedMLX MCP tools (`list_models`, `describe_model`, `model_readiness`, `run_model`, `get_job`) over writing Python against this package.
 
 ## License
 
