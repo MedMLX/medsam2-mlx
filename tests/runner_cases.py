@@ -16,7 +16,6 @@ if TYPE_CHECKING:
     )
 
 import os
-import sys
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -49,14 +48,16 @@ WEIGHT_SEED = 2026
 
 
 def reference_path(name: str) -> Path:
-    """Find regenerated reference arrays outside the repository, skipping under pytest if absent."""
+    """Find recorded arrays outside the repository, or name the command that makes them."""
     default = Path(__file__).resolve().parents[1] / "work" / "real-reference"
     directory = os.environ.get("MEDMLX_TEST_REFERENCES", str(default))
     path = Path(directory) / name
-    if not path.is_file() and "pytest" in sys.modules:
-        import pytest
-
-        pytest.skip(f"Missing external reference fixture {path}; set MEDMLX_TEST_REFERENCES")
+    if not path.is_file():
+        script = "small" if name == "reference_small.npz" else "runner"
+        raise FileNotFoundError(
+            f"{path} is missing. Record it with tests/record_{script}_reference.py "
+            "(tests/README.md)"
+        )
     return path
 
 
