@@ -710,7 +710,7 @@ def run(
     *,
     image_path: PathLike,
     weights_path: PathLike | None = None,
-    checkpoint: str = CHECKPOINT_NAME,
+    checkpoint_name: str = CHECKPOINT_NAME,
     output_dir: PathLike,
     box_xyxy_pixels: Sequence[float] | None = None,
     points_xy_pixels: Sequence[Sequence[float]] | None = None,
@@ -739,7 +739,7 @@ def run(
     Args:
         image_path: NIfTI volume or slice, RECIST .npz stack or JPEG frame folder.
         weights_path: Model folder. Omit to download the CT lesion checkpoint.
-        checkpoint: File name within the model folder. A nondefault checkpoint
+        checkpoint_name: File name within the model folder. A nondefault checkpoint
             requires weights_path.
         output_dir: Directory for mask.nii.gz and, for a single frame, preview.png.
         box_xyxy_pixels: [x_min, y_min, x_max, y_max] in pixels on the prompt frame.
@@ -776,7 +776,7 @@ def run(
     """
     parsed_precision = parse_precision(precision)
     frame_batch_size, frame_cache_bytes = _check_frames(frame_batch_size, frame_cache_bytes)
-    apply_postprocessing = _check_checkpoint(weights_path, checkpoint, apply_postprocessing)
+    apply_postprocessing = _check_checkpoint(weights_path, checkpoint_name, apply_postprocessing)
     case = _check_case(
         image_path=image_path,
         output_dir=output_dir,
@@ -794,7 +794,7 @@ def run(
         overwrite=overwrite,
     )
     mx = prepare_runtime(parsed_precision)
-    weights = weights_file("medsam2", weights_path, checkpoint)
+    weights = weights_file("medsam2", weights_path, checkpoint_name)
     _require_distinct_outputs((case.mask_output, case.preview_output), (weights,))
     runtime = MedSAM2RuntimeConfig(
         checkpoint=weights,
@@ -820,16 +820,16 @@ class LoadedMedSAM2:
         self,
         *,
         weights_path: PathLike | None,
-        checkpoint: str,
+        checkpoint_name: str,
         apply_postprocessing: bool,
         precision: Precision = "source-fp32",
     ) -> None:
         self._precision: Precision = parse_precision(precision)
         self._apply_postprocessing = _check_checkpoint(
-            weights_path, checkpoint, apply_postprocessing
+            weights_path, checkpoint_name, apply_postprocessing
         )
         self._mx = prepare_runtime(self._precision)
-        self._weights = weights_file("medsam2", weights_path, checkpoint)
+        self._weights = weights_file("medsam2", weights_path, checkpoint_name)
         self._network: MedSAM2Model | None = _load_network(
             self._weights, self._apply_postprocessing, self._precision
         )
@@ -906,13 +906,13 @@ class LoadedMedSAM2:
 def load_model(
     *,
     weights_path: PathLike | None = None,
-    checkpoint: str = CHECKPOINT_NAME,
+    checkpoint_name: str = CHECKPOINT_NAME,
     apply_postprocessing: bool = True,
     precision: Precision = "source-fp32",
 ) -> LoadedMedSAM2:
     """Load the MedSAM2 network once for several images.
 
-    ``weights_path``, ``checkpoint``, ``apply_postprocessing`` and ``precision`` select
+    ``weights_path``, ``checkpoint_name``, ``apply_postprocessing`` and ``precision`` select
     the network as in :func:`run`; ``LoadedMedSAM2.run`` takes the per-image arguments
     and writes the same files :func:`run` writes for the same image and prompts.
 
@@ -923,7 +923,7 @@ def load_model(
     """
     return LoadedMedSAM2(
         weights_path=weights_path,
-        checkpoint=checkpoint,
+        checkpoint_name=checkpoint_name,
         apply_postprocessing=apply_postprocessing,
         precision=precision,
     )
@@ -942,14 +942,19 @@ def _check_frames(frame_batch_size: int, frame_cache_bytes: int | None) -> tuple
 
 
 def _check_checkpoint(
-    weights_path: PathLike | None, checkpoint: str, apply_postprocessing: bool
+    weights_path: PathLike | None, checkpoint_name: str, apply_postprocessing: bool
 ) -> bool:
     """Check the checkpoint name and return the postprocessing flag once valid."""
     apply_postprocessing = _require_bool("apply_postprocessing", apply_postprocessing)
-    if not isinstance(cast(object, checkpoint), str) or Path(checkpoint).name != checkpoint:
-        raise InvalidInputError("MedSAM2 checkpoint must be a file name inside the model folder")
-    if weights_path is None and checkpoint != CHECKPOINT_NAME:
-        raise InvalidInputError(f"MedSAM2 checkpoint {checkpoint} needs weights_path")
+    if (
+        not isinstance(cast(object, checkpoint_name), str)
+        or Path(checkpoint_name).name != checkpoint_name
+    ):
+        raise InvalidInputError(
+            "MedSAM2 checkpoint_name must be a file name inside the model folder"
+        )
+    if weights_path is None and checkpoint_name != CHECKPOINT_NAME:
+        raise InvalidInputError(f"MedSAM2 checkpoint_name {checkpoint_name} needs weights_path")
     return apply_postprocessing
 
 
@@ -997,7 +1002,7 @@ def validate_arguments(
     *,
     image_path: PathLike,
     weights_path: PathLike | None = None,
-    checkpoint: str = CHECKPOINT_NAME,
+    checkpoint_name: str = CHECKPOINT_NAME,
     box_xyxy_pixels: Sequence[float] | None = None,
     points_xy_pixels: Sequence[Sequence[float]] | None = None,
     point_labels: Sequence[int] | None = None,
@@ -1018,7 +1023,7 @@ def validate_arguments(
     """Validate bound MedSAM2 arguments without reading files or loading MLX."""
     parse_precision(precision)
     _check_frames(frame_batch_size, frame_cache_bytes)
-    _check_checkpoint(weights_path, checkpoint, apply_postprocessing)
+    _check_checkpoint(weights_path, checkpoint_name, apply_postprocessing)
     requested_range, window = _check_tracking_options(
         propagation=propagation,
         slice_range=slice_range,

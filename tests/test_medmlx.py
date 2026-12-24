@@ -399,10 +399,31 @@ def test_mismatched_weights_raise_asset_not_ready(tmp_path: Path, weights: str) 
         medmlx.run(
             image_path=write_volume(tmp_path, "slice2d"),
             weights_path=tmp_path,
-            checkpoint=weights,
+            checkpoint_name=weights,
             output_dir=tmp_path / "out",
             box_xyxy_pixels=[2, 3, 20, 15],
         )
+
+
+def test_checkpoint_name_checked_before_download(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Refuse a checkpoint_name path or a nondefault name without weights_path before download."""
+    def download(_model_id: str) -> Path:
+        """Fail if the runner asks for weights before checking its arguments."""
+        pytest.fail("weights were requested before the arguments were checked")
+
+    monkeypatch.setattr(core_weights, "weights_dir", download)
+    volume = write_volume(tmp_path, "slice2d")
+    with pytest.raises(InvalidInputError, match="checkpoint_name"):
+        medmlx.run(
+            image_path=volume,
+            output_dir=tmp_path / "out",
+            box_xyxy_pixels=[2, 3, 20, 15],
+            checkpoint_name="sub/MedSAM2_latest.safetensors",
+        )
+    with pytest.raises(InvalidInputError, match="checkpoint_name"):
+        medmlx.load_model(checkpoint_name="MedSAM2_latest.safetensors")
 
 
 @pytest.mark.parametrize(

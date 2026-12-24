@@ -7,7 +7,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 [![PyPI](https://img.shields.io/pypi/v/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medsam2-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.6.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -33,7 +33,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "medsam2-mlx>=0.6.0"
+uv pip install "medsam2-mlx>=0.7.0"
 ```
 
 `frame_cache_bytes`, `frame_batch_size` and `precision` configure the frame cache, the encoder batch and the arithmetic precision in `MedSAM2RuntimeConfig`.
@@ -55,10 +55,10 @@ downloads them ahead of time. For local weights, pass a folder containing
 `MedSAM2_CTLesion.safetensors` as `weights_path`. The published
 [weight repository](https://huggingface.co/MedMLX/medsam2-mlx) also contains the other
 four MedSAM2 checkpoints; pass that folder as `weights_path` and the file name as
-`checkpoint`.
+`checkpoint_name`.
 
 To segment several images with one loaded network, use `load_model`. It takes
-`weights_path`, `checkpoint`, `apply_postprocessing` and `precision`; each `model.run` call takes
+`weights_path`, `checkpoint_name`, `apply_postprocessing` and `precision`; each `model.run` call takes
 the other arguments of `run`:
 
 ```python
@@ -79,7 +79,7 @@ with load_model() as model:
 | `image_path` | NIfTI CT volume or slice, `.npz` RECIST stack, or folder of `.jpg`/`.jpeg` frames |
 | `output_dir` | Directory for the outputs; created if missing |
 | `weights_path` | Optional model folder |
-| `checkpoint` | Checkpoint file name in the folder, `MedSAM2_CTLesion.safetensors` by default |
+| `checkpoint_name` | Checkpoint file name in the folder, `MedSAM2_CTLesion.safetensors` by default |
 | `box_xyxy_pixels` | `[x_min, y_min, x_max, y_max]` pixels on `frame_index`; combinable with `points_xy_pixels` |
 | `points_xy_pixels`, `point_labels` | `[[x, y], ...]` pixels on `frame_index`, each labeled `1` foreground or `0` background |
 | `prompt_mask_path` | Binary seed NIfTI with the input's shape and affine, instead of a box or points |
@@ -171,4 +171,4 @@ medmlx describe medsam2
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.6.0/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.6.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
+[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.0/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
