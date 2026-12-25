@@ -160,6 +160,44 @@ masks = {frame_idx: logits > 0 for frame_idx, ids, logits in predictor.propagate
 - Weights must hold the 471 FP32 tensors of `sam2.1_hiera_t512`, which all five released
   MedSAM2 checkpoints share.
 
+### Check a native port against Python
+
+Reuse `predictor`, `np` and `Path` from the Python example above. Use the
+same CT lesion checkpoint and `source-fp32` in both implementations.
+Enable postprocessing. Start with a fresh output folder name for each run.
+The off-center ellipse exposes swapped x and y coordinates.
+
+```python
+y, x = np.indices((512, 512))
+gray = np.where(((x - 160) / 64)**2 + ((y - 320) / 40)**2 < 1, 1, 0)
+mean = np.array([0.485, 0.456, 0.406], np.float32)[:, None, None]
+std = np.array([0.229, 0.224, 0.225], np.float32)[:, None, None]
+images = ((gray.astype(np.float32) - mean) / std)[None]
+state = predictor.init_state(images, 512, 512)
+_, _, logits = predictor.add_new_points_or_box(
+    state, 0, 1, box=np.array([90, 270, 230, 370], np.float32)
+)
+values = logits[0, 0].astype("<f4")
+assert values.shape == (512, 512) and np.isfinite(values).all()
+mask = (values > 0).astype(np.uint8)
+assert mask[320, 160] and not mask[160, 320]
+folder = Path("reference")
+folder.mkdir()
+(folder / "input.f32").write_bytes(images.astype("<f4").tobytes())
+(folder / "logits.f32").write_bytes(values.tobytes())
+(folder / "mask.u8").write_bytes(mask.tobytes())
+```
+
+Start with the saved input to check inference independently of preprocessing.
+The input has shape `(1, 3, 512, 512)`. Logits and labels each have shape
+`(512, 512)`, with x changing fastest. Both `.f32` files use little-endian
+FP32. Each label is one byte (0 or 1).
+
+Check both sets of logits for finite values. Report the maximum absolute
+logit difference and the count of differing labels. For any flipped labels,
+inspect logits near zero. Record the package version and weight revision.
+This checks one box on one frame. Test tracking separately.
+
 ## Use with MedMLX
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
