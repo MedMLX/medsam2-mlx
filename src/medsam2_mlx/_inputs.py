@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, cast
 import nibabel as nib
 import numpy as np
 from medmlx_core.errors import InvalidInputError
+from medmlx_core.geometry import same_grid
 from nibabel.arrayproxy import ArrayProxy
 from nibabel.filebasedimages import ImageFileError
 from nibabel.nifti1 import Nifti1Image
@@ -446,8 +447,10 @@ def load_source_aligned_mask(
         raise InvalidInputError(
             f"MedSAM2 mask shape {mask.shape} does not match source shape {shape}"
         )
-    if mask_image.affine is None or source.affine is None or not np.array_equal(
-        mask_image.affine, source.affine
+    # Saving a qform source's mask rounds its affine to float32, so compare within 1e-5.
+    if mask_image.affine is None or source.affine is None or not same_grid(
+        mask.shape, np.asarray(mask_image.affine, dtype=np.float64),
+        shape, np.asarray(source.affine, dtype=np.float64), atol_mm=1e-5,
     ):
         raise InvalidInputError("MedSAM2 mask affine/grid does not match the source NIfTI volume")
     if not np.all(np.isin(mask, (0, 1))):

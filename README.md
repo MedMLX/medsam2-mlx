@@ -7,7 +7,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 [![PyPI](https://img.shields.io/pypi/v/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medsam2-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.0/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -33,7 +33,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "medsam2-mlx>=0.7.0"
+uv pip install "medsam2-mlx>=0.7.1"
 ```
 
 `frame_cache_bytes`, `frame_batch_size` and `precision` configure the frame cache, the encoder batch and the arithmetic precision in `MedSAM2RuntimeConfig`.
@@ -160,6 +160,44 @@ masks = {frame_idx: logits > 0 for frame_idx, ids, logits in predictor.propagate
 - Weights must hold the 471 FP32 tensors of `sam2.1_hiera_t512`, which all five released
   MedSAM2 checkpoints share.
 
+### Check a native port against Python
+
+Reuse `predictor`, `np` and `Path` from the Python example above. Use the
+same CT lesion checkpoint and `source-fp32` in both implementations.
+Enable postprocessing. Start with a fresh output folder name for each run.
+The off-center ellipse exposes swapped x and y coordinates.
+
+```python
+y, x = np.indices((512, 512))
+gray = np.where(((x - 160) / 64)**2 + ((y - 320) / 40)**2 < 1, 1, 0)
+mean = np.array([0.485, 0.456, 0.406], np.float32)[:, None, None]
+std = np.array([0.229, 0.224, 0.225], np.float32)[:, None, None]
+images = ((gray.astype(np.float32) - mean) / std)[None]
+state = predictor.init_state(images, 512, 512)
+_, _, logits = predictor.add_new_points_or_box(
+    state, 0, 1, box=np.array([90, 270, 230, 370], np.float32)
+)
+values = logits[0, 0].astype("<f4")
+assert values.shape == (512, 512) and np.isfinite(values).all()
+mask = (values > 0).astype(np.uint8)
+assert mask[320, 160] and not mask[160, 320]
+folder = Path("reference")
+folder.mkdir()
+(folder / "input.f32").write_bytes(images.astype("<f4").tobytes())
+(folder / "logits.f32").write_bytes(values.tobytes())
+(folder / "mask.u8").write_bytes(mask.tobytes())
+```
+
+Start with the saved input to check inference independently of preprocessing.
+The input has shape `(1, 3, 512, 512)`. Logits and labels each have shape
+`(512, 512)`, with x changing fastest. Both `.f32` files use little-endian
+FP32. Each label is one byte (0 or 1).
+
+Check both sets of logits for finite values. Report the maximum absolute
+logit difference and the count of differing labels. For any flipped labels,
+inspect logits near zero. Record the package version and weight revision.
+This checks one box on one frame. Test tracking separately.
+
 ## Use with MedMLX
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
@@ -171,4 +209,4 @@ medmlx describe medsam2
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.0/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
+[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).

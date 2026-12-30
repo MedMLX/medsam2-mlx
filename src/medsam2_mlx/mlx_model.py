@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 from medmlx_core.typing import ArrayInput
 
-from medsam2_mlx._types import ImageFeatures, MemoryEntry, OutputBanks
+from medsam2_mlx._types import ImageFeatures, MemoryEntry
 
 if TYPE_CHECKING:
     from mlx.core import array
@@ -22,7 +22,7 @@ from medsam2_mlx._runtime import as_mx, import_mlx
 from medsam2_mlx.config import SAM2_1_HIERA_T512, Sam2Config
 from medsam2_mlx.precision import Precision, parse_precision, prepare_runtime
 
-__all__ = ["MedSAM2Model", "condition_memory", "create_model", "encode_memory", "resize_mask"]
+__all__ = ["MedSAM2Model", "create_model", "encode_memory", "resize_mask"]
 
 
 def __getattr__(name: str) -> object:
@@ -67,40 +67,6 @@ def resize_mask(mask: ArrayInput, size: tuple[int, int], *, antialias: bool = Fa
 
     return interpolate_bilinear(
         as_mx(mask), cast(tuple[int, int], tuple(size)), antialias=antialias
-    )
-
-
-def condition_memory(
-    model: MedSAM2Model,
-    encoded: ImageFeatures,
-    outputs: OutputBanks,
-    *,
-    frame_idx: int,
-    num_frames: int,
-    reverse: bool,
-) -> array:
-    """Condition a tracked frame's features on the memory bank (SAM2Base, eval mode).
-
-    ``encoded`` holds ``vision_features`` (B, C, H, W) and ``vision_pos_enc``;
-    ``outputs`` holds ``cond_frame_outputs`` and ``non_cond_frame_outputs`` with
-    ``maskmem_features``, ``maskmem_pos_enc``, and ``obj_ptr`` per frame.
-    ``frame_idx`` is the current frame, ``num_frames`` the video length, and
-    ``reverse`` selects tracking toward lower frame indices. Returns the memory-conditioned
-    features, (B, C, H, W).
-    """
-    from medsam2_mlx.sam2_base import flatten_hw
-
-    features = as_mx(encoded["vision_features"])
-    position = as_mx(encoded["vision_pos_enc"][-1])
-    return model.prepare_memory_conditioned_features(
-        frame_idx,
-        False,
-        flatten_hw(features),
-        flatten_hw(position),
-        (features.shape[-2], features.shape[-1]),
-        outputs,
-        num_frames,
-        reverse,
     )
 
 
