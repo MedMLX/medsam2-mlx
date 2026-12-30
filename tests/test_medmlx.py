@@ -23,6 +23,7 @@ from nibabel.nifti2 import Nifti2Image
 from PIL import Image
 
 from medsam2_mlx import medmlx
+from medsam2_mlx._inputs import read_nifti
 from medsam2_mlx._types import (
     HostArray,
     NumericArray,
@@ -376,6 +377,39 @@ def test_multiframe_run_removes_prior_preview(
     assert artifacts["mask"].get("grid_of") is None
     assert artifacts["mask"].get("labels") == [{"value": 1, "name": "object 1"}]
     assert artifacts["preview"]["kind"] == "preview"
+
+
+def test_mask_grid_allows_float32_rounding_but_not_a_shift(tmp_path: Path) -> None:
+    """A mask saved from a qform-only scan rounds its affine; a moved mask is rejected."""
+    cos, sin = np.cos(0.2), np.sin(0.2)
+    affine = np.array([
+        [0.7 * cos, -0.7 * sin, 0, -123.4], [0.7 * sin, 0.7 * cos, 0, -98.7],
+        [0, 0, 1.25, 45.6], [0, 0, 0, 1],
+    ])
+    scan = Nifti1Image(np.zeros((8, 8, 4), np.int16), affine)
+    scan.set_qform(affine, code=1)
+    scan.set_sform(None, code=0)
+    nib.save(scan, tmp_path / "scan.nii.gz")
+    source, _ = read_nifti(tmp_path / "scan.nii.gz")
+    assert source.affine is not None
+    seed = np.zeros((8, 8, 4), np.uint8)
+    seed[2:5, 3:6, 1] = 1
+    for name, shift_mm in (("aligned", 0.0), ("moved", 0.01)):
+        grid = source.affine.copy()
+        grid[0, 3] += shift_mm
+        nib.save(Nifti1Image(seed, grid), tmp_path / f"{name}.nii.gz")
+    aligned, _ = read_nifti(tmp_path / "aligned.nii.gz")
+    assert aligned.affine is not None
+    assert not np.array_equal(aligned.affine, source.affine)
+
+    mask = medmlx.load_source_aligned_mask(
+        tmp_path / "aligned.nii.gz", tmp_path / "scan.nii.gz", source, (4, 8, 8), 1
+    )
+    assert np.array_equal(mask, seed[..., 1].T)
+    with pytest.raises(InvalidInputError, match="affine/grid does not match"):
+        medmlx.load_source_aligned_mask(
+            tmp_path / "moved.nii.gz", tmp_path / "scan.nii.gz", source, (4, 8, 8), 1
+        )
 
 
 @pytest.mark.parametrize(
