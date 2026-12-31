@@ -23,6 +23,7 @@ from medmlx_core.errors import (
     ModelExecutionError,
 )
 from medmlx_core.files import PathLike, output_targets, publish
+from medmlx_core.loaded_model import LoadedModel
 from medmlx_core.outputs import Artifact, artifact
 from medmlx_core.prompts import medsam2_prompt_payload
 from medmlx_core.volumes import save_nifti
@@ -813,8 +814,10 @@ def run(
         mx.clear_cache()
 
 
-class LoadedMedSAM2:
+class LoadedMedSAM2(LoadedModel["MedSAM2Model"]):
     """The MedSAM2 network loaded once for several images; see :func:`load_model`."""
+
+    label = "This MedSAM2 model"
 
     def __init__(
         self,
@@ -828,10 +831,10 @@ class LoadedMedSAM2:
         self._apply_postprocessing = _check_checkpoint(
             weights_path, checkpoint_name, apply_postprocessing
         )
-        self._mx = prepare_runtime(self._precision)
+        mx = prepare_runtime(self._precision)
         self._weights = weights_file("medsam2", weights_path, checkpoint_name)
-        self._network: MedSAM2Model | None = _load_network(
-            self._weights, self._apply_postprocessing, self._precision
+        super().__init__(
+            _load_network(self._weights, self._apply_postprocessing, self._precision), mx
         )
 
     def run(
@@ -855,9 +858,7 @@ class LoadedMedSAM2:
         overwrite: bool = False,
     ) -> RunnerResult:
         """Segment one image with the loaded network; arguments and outputs as in :func:`run`."""
-        network = self._network
-        if network is None:
-            raise RuntimeError("This MedSAM2 model is closed")
+        network = self.network
         frame_batch_size, frame_cache_bytes = _check_frames(frame_batch_size, frame_cache_bytes)
         case = _check_case(
             image_path=image_path,
@@ -890,17 +891,6 @@ class LoadedMedSAM2:
         finally:
             # Freed buffers left in MLX's cache would add to the next image's footprint.
             self._mx.clear_cache()
-
-    def close(self) -> None:
-        """Release the network; later calls to :meth:`run` fail."""
-        self._network = None
-        self._mx.clear_cache()
-
-    def __enter__(self) -> LoadedMedSAM2:
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
 
 
 def load_model(
