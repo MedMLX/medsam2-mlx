@@ -30,6 +30,9 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
@@ -203,9 +206,21 @@ This checks one box on one frame. Test tracking separately.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+medmlx doctor medsam2
 medmlx describe medsam2
+```
+
+Adjust the zero-based frame and box to your scan. Inspect `outputs/cli-medsam/mask.nii.gz` on the prompted slice and adjacent slices.
+
+```sh
+medmlx run medsam2 image_path=ct.nii.gz frame_index=40 \
+  'hu_window:=[-160,240]' 'box_xyxy_pixels:=[120,140,180,200]' propagation=both \
+  output_dir=outputs/cli-medsam
 ```
 
 ## License
