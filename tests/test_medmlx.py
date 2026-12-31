@@ -23,7 +23,7 @@ from nibabel.nifti2 import Nifti2Image
 from PIL import Image
 
 from medsam2_mlx import medmlx
-from medsam2_mlx._inputs import read_nifti
+from medsam2_mlx._inputs import load_frame_folder, read_nifti
 from medsam2_mlx._types import (
     HostArray,
     NumericArray,
@@ -44,6 +44,41 @@ from tests.runner_cases import (
     write_seeded_weights,
     write_volume,
 )
+
+
+def test_frame_folder_orders_numeric_stems_then_falls_back_to_names(tmp_path: Path) -> None:
+    for index in (10, 2, 1):
+        Image.new("L", (8, 8), color=index).save(tmp_path / f"{index}.jpg", quality=100)
+    np.testing.assert_array_equal(load_frame_folder(tmp_path)[:, 0, 0], [1, 2, 10])
+
+    (tmp_path / "2.jpg").rename(tmp_path / "frame.jpeg")
+    np.testing.assert_array_equal(load_frame_folder(tmp_path)[:, 0, 0], [1, 10, 2])
+
+
+@pytest.mark.parametrize("bounds", [[0], [0, True], [-1, 0], [2, 1], [1, 2]])
+def test_slice_range_rejected_by_check_and_run(tmp_path: Path, bounds: list[int]) -> None:
+    path = tmp_path / "scan.nii"
+    nib.save(Nifti1Image(np.arange(192, dtype=np.uint8).reshape(8, 8, 3), np.eye(4)), path)
+    with pytest.raises(InvalidInputError, match="slice_range"):
+        medmlx.validate_arguments(image_path=path, box_xyxy_pixels=[1, 1, 5, 5], slice_range=bounds)
+    with pytest.raises(InvalidInputError, match="slice_range"):
+        medmlx.run(
+            image_path=path, output_dir=tmp_path, box_xyxy_pixels=[1, 1, 5, 5], slice_range=bounds,
+            weights_path=tmp_path,
+        )
+
+
+def test_output_cannot_replace_seed_mask(tmp_path: Path) -> None:
+    scan = tmp_path / "scan.nii"
+    seed = tmp_path / "mask.nii.gz"
+    data = np.arange(64, dtype=np.uint8).reshape(8, 8, 1)
+    nib.save(Nifti1Image(data, np.eye(4)), scan)
+    nib.save(Nifti1Image((data > 32).astype(np.uint8), np.eye(4)), seed)
+    with pytest.raises(InvalidInputError, match="replace input"):
+        medmlx.run(
+            image_path=scan, output_dir=tmp_path, prompt_mask_path=seed, overwrite=True,
+            weights_path=tmp_path,
+        )
 
 
 @pytest.fixture(scope="module")

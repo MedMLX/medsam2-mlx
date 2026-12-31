@@ -267,6 +267,9 @@ def load_frame_folder(path: Path) -> HostArray:
     )
     if not frame_paths:
         raise InvalidInputError(f"MedSAM2 frame folder has no .jpg/.jpeg frames: {path}")
+    # Stable sort keeps a deterministic name tie-breaker for e.g. 01.jpg and 1.jpg.
+    if all(entry.stem.isdecimal() for entry in frame_paths):
+        frame_paths.sort(key=lambda entry: int(entry.stem))
     frames: list[HostArray] = []
     shape: tuple[int, int] | None = None
     for frame_path in frame_paths:

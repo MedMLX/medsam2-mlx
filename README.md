@@ -44,7 +44,7 @@ uv pip install "medsam2-mlx>=0.7.1"
 from medsam2_mlx import run
 
 result = run(
-    image_path="ct.nii.gz", output_dir="out",
+    image_path="ct.nii.gz", output_dir="out", hu_window=(-160, 240),
     box_xyxy_pixels=[120, 140, 180, 200], frame_index=40, propagation="both",
 )
 print(result["outputs"])
@@ -67,7 +67,7 @@ from medsam2_mlx import load_model
 with load_model() as model:
     for case, box, frame in [("ct1", [120, 140, 180, 200], 40), ("ct2", [90, 110, 150, 170], 55)]:
         model.run(
-            image_path=f"{case}.nii.gz", output_dir=f"out/{case}",
+            image_path=f"{case}.nii.gz", output_dir=f"out/{case}", hu_window=(-160, 240),
             box_xyxy_pixels=box, frame_index=frame, propagation="both",
         )
 ```
@@ -85,7 +85,7 @@ with load_model() as model:
 | `prompt_mask_path` | Binary seed NIfTI with the input's shape and affine, instead of a box or points |
 | `frame_index`, `obj_id` | Zero-based prompt slice (default `0`) and positive object label (default `1`) |
 | `prompts` | Prompts for several objects, replacing the single-object arguments |
-| `hu_window` | Optional `(lower, upper)` clip before min-max scaling to uint8 |
+| `hu_window` | For CT, set `(lower, upper)` in HU to the target tissue window before scaling to uint8. Omitting it scales the full intensity range. |
 | `propagation` | `"none"` (default), `"forward"`, `"reverse"` or `"both"` |
 | `slice_range` | Optional inclusive `[start, end]` that contains every prompt's slice |
 | `frame_cache_bytes` | Optional byte limit for reusable image-encoder features. Least-recently-used batches are evicted together. A zero limit recomputes frames on demand. |
@@ -113,8 +113,8 @@ with load_model() as model:
 | Input | Preprocessing |
 | :--- | :--- |
 | NIfTI volume | Optionally clipped to `hu_window` and min-max scaled to uint8; every frame is then bicubic-resized to 512×512 and ImageNet-normalized |
-| `.npz` | Follows the upstream RECIST script: `imgs` in `[0, 256)` is rounded and clipped to uint8, never min-max scaled, with an optional `spacing` |
-| Frame folder | Follows the upstream demo's video path; frames are read as grayscale, so color frames differ from upstream |
+| `.npz` | Use RECIST-style `imgs` in `[0, 256)` with optional `spacing`. This runtime rounds and clips to uint8. Propagation starts from the box or points, without the RECIST script’s mask reseeding. |
+| Frame folder | Frames load in grayscale, in numeric order if all file stems are decimal numbers and by file name otherwise |
 
 **Outputs**
 

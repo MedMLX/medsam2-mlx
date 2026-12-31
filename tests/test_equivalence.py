@@ -150,6 +150,41 @@ def test_memory_encoder_matches_reference(
     assert relative_error(position, reference[f"memenc/pos_{binarize}"]) < MODULE_RTOL
 
 
+def test_encode_memory_stores_bf16_features(
+    model: MedSAM2Model, reference: dict[str, HostArray]
+) -> None:
+    from mlx.core import array as mlx_array
+
+    encoded = model.forward_image(mx.array(reference["image/input"]))
+    memory = mlx_model.encode_memory(
+        model, encoded, reference["memenc/pred_masks_high_res"],
+        reference["memenc/object_score_logits"], binarize=True,
+    )
+    features = memory["maskmem_features"]
+    assert isinstance(features, mlx_array) and features.dtype == mx.bfloat16
+    # BF16 rounds each feature to eight significant bits.
+    assert relative_error(features.astype(mx.float32), reference["memenc/features_True"]) < 0.005
+    position = memory["maskmem_pos_enc"]
+    assert position is not None
+    assert relative_error(position, reference["memenc/pos_True"]) < MODULE_RTOL
+
+
+def test_remove_object_preserves_remaining_mask_and_id(model: MedSAM2Model) -> None:
+    from tests.reference_cases import video_frames
+
+    predictor = build_predictor(MedSAM2RuntimeConfig(), model=model)
+    state = predictor.init_state(video_frames(), 17, 23)
+    mask = np.zeros((17, 23), dtype=np.bool_)
+    mask[4:12, 6:16] = True
+    predictor.add_new_mask(state, 0, 7, ~mask)
+    predictor.add_new_mask(state, 0, 21, mask)
+    _, _, before = next(predictor.propagate_in_video(state, start_frame_idx=0))
+    ids, updated = predictor.remove_object(state, 7)
+    assert ids == [21] and len(updated) == 1 and updated[0][0] == 0
+    np.testing.assert_array_equal(updated[0][1], before[1:])
+    assert predictor.remove_object(state, 21) == ([], [])
+
+
 def _compare_masks(actual: HostArray, expected: HostArray) -> tuple[float, float]:
     """Relative error over real logits, and sign agreement over all pixels.
 

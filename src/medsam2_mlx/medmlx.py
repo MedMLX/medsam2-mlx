@@ -106,6 +106,7 @@ MODEL: ModelDeclaration = {
         "output_dir": "medsam2_out",
         "box_xyxy_pixels": [100, 120, 180, 200],
         "frame_index": 50,
+        "hu_window": [-160, 240],
     },
 }
 
@@ -316,20 +317,24 @@ def validate_slice_range(
     slice_range: tuple[int, int] | None, prompts: tuple[MedSAM2Prompt, ...], depth: int
 ) -> None:
     """Require prompt frames within the volume and an ordered ``slice_range`` containing them."""
-    if any(prompt.frame_idx < 0 or prompt.frame_idx >= depth for prompt in prompts):
-        raise InvalidInputError(f"MedSAM2 prompt frame must be within [0, {depth - 1}]")
+    _validate_frames(_slice_range(slice_range), prompts, depth)
+
+
+def _validate_frames(
+    slice_range: tuple[int, int] | None,
+    prompts: Sequence[_PromptRequest | MedSAM2Prompt],
+    depth: int | None,
+) -> None:
+    """Check prompt containment before reading masks, with depth known only at run time."""
+    if any(p.frame_idx < 0 or (depth is not None and p.frame_idx >= depth) for p in prompts):
+        bounds = "nonnegative" if depth is None else f"within [0, {depth - 1}]"
+        raise InvalidInputError(f"MedSAM2 prompt frame must be {bounds}")
     if slice_range is None:
         return
-    if len(slice_range) != 2:
-        raise InvalidInputError("MedSAM2 slice_range must contain exactly (start, end)")
     start, end = slice_range
-    if any(type(value) is not int for value in slice_range):
-        raise InvalidInputError("MedSAM2 slice_range values must be integer indices")
-    if start < 0 or end >= depth or start > end:
-        raise InvalidInputError(f"MedSAM2 slice_range must be within [0, {depth - 1}] and ordered")
-    if not prompts:
-        raise InvalidInputError("MedSAM2 slice_range requires a prompt")
-    if any(prompt.frame_idx < start or prompt.frame_idx > end for prompt in prompts):
+    if depth is not None and end >= depth:
+        raise InvalidInputError(f"MedSAM2 slice_range must be within [0, {depth - 1}]")
+    if not prompts or any(not start <= p.frame_idx <= end for p in prompts):
         raise InvalidInputError("MedSAM2 slice_range must include every prompt frame")
 
 
@@ -348,17 +353,6 @@ def direction_limit(
 
 
 # --- Runner validation & orchestration -----------------------------------------------
-
-
-def _require_distinct_outputs(outputs: Sequence[Path], inputs: Sequence[Path]) -> None:
-    """Keep source images, prompt masks and weights intact when replacing outputs."""
-    if any(
-        output.resolve() == source.resolve()
-        or (output.exists() and source.exists() and output.samefile(source))
-        for output in outputs
-        for source in inputs
-    ):
-        raise InvalidInputError("MedSAM2 outputs must differ from input images, masks and weights")
 
 
 def _build_predictor(
@@ -442,7 +436,15 @@ def _slice_range(value: object) -> tuple[int, int] | None:
         return None
     if isinstance(value, str | bytes) or not isinstance(value, Sequence):
         raise InvalidInputError("MedSAM2 slice_range must contain exactly (start, end)")
-    return cast(tuple[int, int], tuple(cast(Sequence[object], value)))
+    values = cast(Sequence[object], value)
+    if len(values) != 2:
+        raise InvalidInputError("MedSAM2 slice_range must contain exactly (start, end)")
+    start, end = values
+    if type(start) is not int or type(end) is not int:
+        raise InvalidInputError("MedSAM2 slice_range values must be integer indices")
+    if start < 0 or start > end:
+        raise InvalidInputError("MedSAM2 slice_range must be nonnegative and ordered")
+    return start, end
 
 
 def _hu_window(value: object) -> tuple[float, float] | None:
@@ -494,7 +496,7 @@ def _parse_prompt_path(value: object, *, resolve: bool, label: str) -> Path | No
 
 
 def _parse_prompt_entry(
-    entry: Mapping[str, object], *, default_frame_idx: int, resolve_paths: bool = True
+    entry: Mapping[str, object], *, resolve_paths: bool
 ) -> _PromptRequest:
     """Validate one ``prompts`` mapping; ``obj_id`` is required and ``frame_index`` defaults."""
     unknown = sorted(set(entry) - _PROMPT_ENTRY_KEYS)
@@ -503,7 +505,7 @@ def _parse_prompt_entry(
             f"MedSAM2 prompts entry has unknown keys {unknown}; "
             f"allowed keys are {sorted(_PROMPT_ENTRY_KEYS)}"
         )
-    frame_idx = _require_int("frame_index", entry.get("frame_index", default_frame_idx))
+    frame_idx = _require_int("frame_index", entry.get("frame_index", 0))
     if "obj_id" not in entry:
         raise InvalidInputError("MedSAM2 each prompts entry requires obj_id")
     obj_id = _require_int("obj_id", entry["obj_id"])
@@ -544,7 +546,6 @@ def _parse_prompt_entry(
 def _load_source(
     source_path: Path,
     window: tuple[float, float] | None,
-    outputs: tuple[Path, Path],
 ) -> tuple[NiftiImage, HostArray]:
     """Load NIfTI, RECIST NPZ, or JPEG-folder inputs into a uint8 stack and NIfTI header."""
     if source_path.is_dir():
@@ -552,14 +553,6 @@ def _load_source(
             raise InvalidInputError(
                 "MedSAM2 hu_window applies only to NIfTI input, not a frame folder"
             )
-        _require_distinct_outputs(
-            outputs,
-            tuple(
-                entry
-                for entry in source_path.iterdir()
-                if entry.is_file() and entry.suffix.lower() in FRAME_SUFFIXES
-            ),
-        )
         stack = load_frame_folder(source_path)
         return placeholder_source(stack, spacing=None), stack
     if source_path.suffix.lower() == ".npz":
@@ -615,7 +608,6 @@ def _parse_requests(
             parsed.append(
                 _parse_prompt_entry(
                     cast(Mapping[str, object], entry),
-                    default_frame_idx=0,
                     resolve_paths=resolve_paths,
                 )
             )
@@ -676,13 +668,10 @@ def _build_prompts(
 ) -> tuple[tuple[MedSAM2Prompt, ...], list[int], Path | None]:
     """Validate object IDs, frame indices, and optional seed masks."""
     object_ids = _validate_request_group(requests, propagation=propagation)
+    _validate_frames(requested_range, requests, stack_shape[0])
     prompt_list: list[MedSAM2Prompt] = []
     single_prompt_mask_path: Path | None = None
     for request in requests:
-        if request.frame_idx < 0 or request.frame_idx >= stack_shape[0]:
-            raise InvalidInputError(
-                f"MedSAM2 prompt frame must be within [0, {stack_shape[0] - 1}]"
-            )
         mask = None
         if request.prompt_mask_path is not None:
             mask = load_source_aligned_mask(
@@ -702,9 +691,7 @@ def _build_prompts(
                 normalize_coords=request.normalize_coords,
             )
         )
-    prompt_tuple = tuple(prompt_list)
-    validate_slice_range(requested_range, prompt_tuple, stack_shape[0])
-    return prompt_tuple, object_ids, single_prompt_mask_path
+    return tuple(prompt_list), object_ids, single_prompt_mask_path
 
 
 def run(
@@ -758,7 +745,7 @@ def run(
             normalize_coords, both true by default. Boxes require clear_old_points.
             Omit the single-object arguments, including frame_index and obj_id.
         hu_window: [lower, upper] limits in Hounsfield units for clipping NIfTI
-            input before scaling to 8 bits.
+            input before scaling to 8 bits. For CT, use the target tissue window.
         propagation: "none" segments only the prompted frames. Choose "forward",
             "reverse" or "both" to track objects from one shared prompt frame.
         slice_range: Inclusive zero-based [start, end] limits for tracking.
@@ -796,20 +783,12 @@ def run(
     )
     mx = prepare_runtime(parsed_precision)
     weights = weights_file("medsam2", weights_path, checkpoint_name)
-    _require_distinct_outputs((case.mask_output, case.preview_output), (weights,))
-    runtime = MedSAM2RuntimeConfig(
-        checkpoint=weights,
-        apply_postprocessing=apply_postprocessing,
-        frame_batch_size=frame_batch_size,
-        frame_cache_bytes=frame_cache_bytes,
-        precision=parsed_precision,
-    )
-    predictor: RunnerPredictor[SessionState] | None = None
     try:
-        predictor = _build_predictor(runtime, weights)
-        return _segment(case, predictor, runtime, weights)
+        return _run_case(
+            case, weights, parsed_precision, apply_postprocessing,
+            frame_batch_size, frame_cache_bytes,
+        )
     finally:
-        predictor = None
         gc.collect()
         mx.clear_cache()
 
@@ -876,20 +855,12 @@ class LoadedMedSAM2(LoadedModel["MedSAM2Model"]):
             stop_after_empty=stop_after_empty,
             overwrite=overwrite,
         )
-        _require_distinct_outputs((case.mask_output, case.preview_output), (self._weights,))
-        runtime = MedSAM2RuntimeConfig(
-            checkpoint=self._weights,
-            apply_postprocessing=self._apply_postprocessing,
-            frame_batch_size=frame_batch_size,
-            frame_cache_bytes=frame_cache_bytes,
-            precision=self._precision,
-        )
         try:
-            # A fresh predictor per image keeps no frame features or memories between images.
-            predictor = _build_predictor(runtime, self._weights, network)
-            return _segment(case, predictor, runtime, self._weights)
+            return _run_case(
+                case, self._weights, self._precision, self._apply_postprocessing,
+                frame_batch_size, frame_cache_bytes, network,
+            )
         finally:
-            # Freed buffers left in MLX's cache would add to the next image's footprint.
             self._mx.clear_cache()
 
 
@@ -1037,9 +1008,8 @@ def validate_arguments(
         resolve_paths=False,
     )
     _validate_request_group(requests, propagation=propagation)
+    _validate_frames(requested_range, requests, None)
     for request in requests:
-        if request.frame_idx < 0:
-            raise InvalidInputError("MedSAM2 prompt frame must be nonnegative")
         if request.prompt_mask_path is None:
             MedSAM2Prompt(
                 box_xyxy=request.box,
@@ -1053,16 +1023,6 @@ def validate_arguments(
             )
         elif request.point_labels:
             raise InvalidInputError("MedSAM2 prompt_mask_path cannot combine with point_labels")
-    if requested_range is not None:
-        if len(requested_range) != 2:
-            raise InvalidInputError("MedSAM2 slice_range must contain exactly (start, end)")
-        if any(type(value) is not int for value in requested_range):
-            raise InvalidInputError("MedSAM2 slice_range values must be integer indices")
-        start, end = requested_range
-        if start < 0 or start > end:
-            raise InvalidInputError("MedSAM2 slice_range must be nonnegative and ordered")
-        if any(request.frame_idx < start or request.frame_idx > end for request in requests):
-            raise InvalidInputError("MedSAM2 slice_range must include every prompt frame")
 
 
 def _check_case(
@@ -1093,12 +1053,6 @@ def _check_case(
     source_path = Path(image_path).expanduser().resolve()
     if not source_path.exists():
         raise InvalidInputError(f"image_path not found: {source_path}")
-    targets = output_targets(
-        output_dir, {"mask": MASK_NAME, "preview": PREVIEW_NAME},
-        overwrite=overwrite, inputs=[source_path],
-    )
-    mask_output, preview_output = targets["mask"], targets["preview"]
-    source, stack = _load_source(source_path, window, (mask_output, preview_output))
     requests = _parse_requests(
         prompts=prompts,
         box_xyxy_pixels=box_xyxy_pixels,
@@ -1108,12 +1062,18 @@ def _check_case(
         frame_index=frame_index,
         obj_id=obj_id,
     )
-    _require_distinct_outputs(
-        (mask_output, preview_output),
-        tuple(
-            request.prompt_mask_path for request in requests if request.prompt_mask_path is not None
-        ),
+    inputs = [source_path]
+    inputs.extend(r.prompt_mask_path for r in requests if r.prompt_mask_path is not None)
+    if source_path.is_dir():
+        inputs.extend(
+            path for path in source_path.iterdir()
+            if path.is_file() and path.suffix.lower() in FRAME_SUFFIXES
+        )
+    targets = output_targets(
+        output_dir, {"mask": MASK_NAME, "preview": PREVIEW_NAME},
+        overwrite=overwrite, inputs=inputs,
     )
+    source, stack = _load_source(source_path, window)
     prompt_tuple, object_ids, single_prompt_mask_path = _build_prompts(
         requests,
         source_path=source_path,
@@ -1124,8 +1084,8 @@ def _check_case(
     )
     return _Case(
         source_path=source_path,
-        mask_output=mask_output,
-        preview_output=preview_output,
+        mask_output=targets["mask"],
+        preview_output=targets["preview"],
         source=source,
         stack=stack,
         prompt_tuple=prompt_tuple,
@@ -1138,13 +1098,28 @@ def _check_case(
     )
 
 
-def _segment(
+def _run_case(
     case: _Case,
-    predictor: RunnerPredictor[SessionState],
-    runtime: MedSAM2RuntimeConfig,
     weights: Path,
+    precision: Precision,
+    apply_postprocessing: bool,
+    frame_batch_size: int,
+    frame_cache_bytes: int | None,
+    network: MedSAM2Model | None = None,
 ) -> RunnerResult:
-    """Track the prompted objects through one checked image and publish its mask."""
+    """Use a fresh predictor for each image, even with an already loaded network."""
+    # The checkpoint is resolved only after the input passes validation.
+    for output in (case.mask_output, case.preview_output):
+        if output.exists() and output.samefile(weights):
+            raise InvalidInputError(f"Output {output} would replace weights {weights}")
+    runtime = MedSAM2RuntimeConfig(
+        checkpoint=weights,
+        apply_postprocessing=apply_postprocessing,
+        frame_batch_size=frame_batch_size,
+        frame_cache_bytes=frame_cache_bytes,
+        precision=precision,
+    )
+    predictor = _build_predictor(runtime, weights, network)
     source, stack, prompt_tuple = case.source, case.stack, case.prompt_tuple
     mask_output, preview_output = case.mask_output, case.preview_output
     try:

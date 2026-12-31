@@ -24,9 +24,6 @@ if TYPE_CHECKING:
 
     from medsam2_mlx._ops import Conv2d
 
-# MLX Steel FlashAttention head dims that compute softmax in FP32 internally on BF16 inputs.
-_METAL_SDPA_FP32_SOFTMAX_DIMS = frozenset({64, 96, 128})
-
 
 def prepare_runtime(precision: Precision = "source-fp32") -> MlxRuntime:
     """Validate ``precision``, initialize Metal MLX with cache cap, and verify matmul mode."""
@@ -88,21 +85,8 @@ def weight_fingerprint(module: mlx_nn.Module) -> tuple[int, ...]:
 
 
 def sdpa_fp32_softmax(q: array, k: array, v: array, *, scale: float) -> array:
-    """Scaled dot-product attention keeping softmax accumulation in FP32.
-
-    For FP32 inputs, delegates directly to ``mx.fast.scaled_dot_product_attention``.
-    For BF16 inputs, uses Metal Steel FlashAttention on head dimensions whose kernel
-    accumulates softmax in FP32 (64, 96, 128), and falls back to BF16 QK^T/PV with
-    ``mx.softmax(..., precise=True)`` on other head dimensions (e.g. 256 in memory
-    attention or 16 in reduced test graphs).
-    """
-    mx = import_mlx()
-    if q.dtype == mx.float32 or q.shape[-1] in _METAL_SDPA_FP32_SOFTMAX_DIMS:
-        return mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
-    q_scaled = (q.astype(mx.float32) * scale).astype(q.dtype)
-    scores = q_scaled @ mx.swapaxes(k, -1, -2)
-    probs = mx.softmax(scores, axis=-1, precise=True)
-    return probs @ v
+    """Use MLX attention, which accumulates softmax in float32 for every input dtype."""
+    return import_mlx().fast.scaled_dot_product_attention(q, k, v, scale=scale)
 
 
 __all__ = [
