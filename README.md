@@ -97,9 +97,10 @@ with load_model() as model:
 
 **Prompts**
 
-- For NIfTI, `frame_index` uses the third voxel axis, and box and point coordinates use the
-  first two stored voxel axes. Coordinates are checked for shape and finiteness but not
-  clipped.
+- For NIfTI, `x` in `box_xyxy_pixels` and `points_xy_pixels` indexes the first
+  stored voxel axis, `y` the second and `frame_index` the third. Use the stored
+  voxel order when a viewer rotates or flips the image. Coordinates must be
+  finite and are left unclipped.
 - Each `prompts` entry is a mapping with a required `obj_id` and any of `frame_index`,
   `box_xyxy_pixels`, `points_xy_pixels`, `point_labels`, `prompt_mask_path`,
   `clear_old_points` and `normalize_coords`; other keys are rejected. A box requires
