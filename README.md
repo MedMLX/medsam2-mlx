@@ -7,7 +7,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 [![PyPI](https://img.shields.io/pypi/v/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medsam2-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.8.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -36,7 +36,7 @@ create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "medsam2-mlx>=0.7.1"
+uv pip install "medsam2-mlx>=0.8.0"
 ```
 
 ## Run
@@ -115,7 +115,7 @@ with load_model() as model:
 | :--- | :--- |
 | NIfTI volume | Optionally clipped to `hu_window` and min-max scaled to uint8; every frame is then bicubic-resized to 512×512 and ImageNet-normalized |
 | `.npz` | Use RECIST-style `imgs` in `[0, 256)` with optional `spacing`. This runtime rounds and clips to uint8. Propagation starts from the box or points, without the RECIST script’s mask reseeding. |
-| Frame folder | Frames load in grayscale, in file-name order. The unreleased development version uses numeric order when all file stems are decimal numbers. |
+| Frame folder | Frames load in grayscale, in numeric order when all file stems are decimal numbers and in file-name order otherwise. |
 
 **Outputs**
 
@@ -210,7 +210,7 @@ For the CLI and MCP server, install the `segment` group in an isolated tool
 environment. Skip the install if you already have `medmlx[all,mcp]`.
 
 ```sh
-uv tool install --python 3.13 "medmlx[segment,mcp]>=0.17.0"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
 medmlx doctor medsam2
 medmlx describe medsam2
 ```
@@ -225,4 +225,4 @@ medmlx run medsam2 image_path=ct.nii.gz frame_index=40 \
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
+[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.8.0/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.8.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
