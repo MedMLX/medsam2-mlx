@@ -10,7 +10,6 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from medsam2_mlx._types import (
-        BoxCoordinates,
         HostArray,
         Propagation,
     )
@@ -35,7 +34,7 @@ class RunnerCase(TypedDict):
     volume: str
     frame: int
     propagation: Propagation
-    box: NotRequired[BoxCoordinates]
+    box: NotRequired[tuple[float, float, float, float]]
     mask: NotRequired[tuple[slice, slice]]
     slice_range: NotRequired[tuple[int, int]]
     obj_id: NotRequired[int]

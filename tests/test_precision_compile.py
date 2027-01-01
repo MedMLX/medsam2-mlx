@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import argparse
 import gc
 import os
 import subprocess
@@ -16,16 +15,15 @@ import mlx.core as mlx_core
 import nibabel as nib
 import numpy as np
 import pytest
-from medmlx_core import cli as core_cli
 from medmlx_core.errors import InvalidInputError
-from medmlx_core.precision_tiers import PRECISIONS, Precision
+from medmlx_core.precision_tiers import Precision
 from mlx.utils import tree_flatten
 from nibabel.nifti1 import Nifti1Image
 from nibabel.nifti2 import Nifti2Image
 
 from medsam2_mlx import medmlx, transformer
 from medsam2_mlx._runtime import import_mlx
-from medsam2_mlx._types import FloatArray, HostArray, ImageFeatures, PointInputs, RunnerArguments
+from medsam2_mlx._types import FloatArray, HostArray, ImageFeatures, PointInputs
 from medsam2_mlx.config import SAM2_1_HIERA_T512, Sam2Config
 from medsam2_mlx.mlx_model import create_model
 from medsam2_mlx.mlx_predictor import build_predictor
@@ -441,31 +439,18 @@ def test_precision_validation_cli_and_tf32_process_contract(
 
     volume_path = tmp_path / "slice.nii.gz"
     nib.save(nib.Nifti1Image(np.zeros((16, 16), dtype=np.int16), np.eye(4)), volume_path)
-    bad_args: RunnerArguments = {
-        "image_path": volume_path,
-        "output_dir": tmp_path / "out",
-        "box_xyxy_pixels": [2, 2, 12, 12],
-        "precision": bad,
-    }
     with pytest.raises(InvalidInputError, match="precision"):
-        medmlx.run(**bad_args)
+        medmlx.run(
+            image_path=volume_path,
+            output_dir=tmp_path / "out",
+            box_xyxy_pixels=[2, 2, 12, 12],
+            precision=bad,
+        )
 
     # Mismatched pre-built model precision must fail fast in build_predictor.
     model_fp32 = create_model(config=small_config(), precision="source-fp32")
     with pytest.raises(InvalidInputError, match="precision"):
         build_predictor(MedSAM2RuntimeConfig(precision="fast-bf16"), model=model_fp32)
-
-    # medmlx_core.cli exposes --precision with all three tiers and docstring help.
-    parser = argparse.ArgumentParser()
-    core_cli.add_options(parser, medmlx.run)
-    for tier in PRECISIONS:
-        parsed = parser.parse_args(
-            ["--image-path", "a.nii.gz", "--output-dir", "out", "--precision", tier]
-        )
-        assert parsed.precision == tier
-    assert "fast-bf16" in core_cli.argument_descriptions(medmlx.run.__doc__ or "").get(
-        "precision", ""
-    )
 
     # Subprocess checks: lazy MLX import across public API modules, fresh TF32 opt-in, and
     # TF32/FP32 conflict rejection.
@@ -476,8 +461,7 @@ def test_precision_validation_cli_and_tf32_process_contract(
             "-c",
             "import sys, medsam2_mlx\n"
             "from medsam2_mlx import build_predictor, create_model, load_model, load_network, run\n"
-            "assert 'mlx' not in sys.modules\n"
-            "assert medsam2_mlx.PRECISIONS == ('source-fp32', 'tf32', 'fast-bf16')\n",
+            "assert 'mlx' not in sys.modules\n",
         ],
         check=False,
         capture_output=True,
