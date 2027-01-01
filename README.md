@@ -39,8 +39,6 @@ source .venv/bin/activate
 uv pip install "medsam2-mlx>=0.7.1"
 ```
 
-`frame_cache_bytes`, `frame_batch_size` and `precision` configure the frame cache, the encoder batch and the arithmetic precision in `MedSAM2RuntimeConfig`.
-
 ## Run
 
 ```python
@@ -117,7 +115,7 @@ with load_model() as model:
 | :--- | :--- |
 | NIfTI volume | Optionally clipped to `hu_window` and min-max scaled to uint8; every frame is then bicubic-resized to 512×512 and ImageNet-normalized |
 | `.npz` | Use RECIST-style `imgs` in `[0, 256)` with optional `spacing`. This runtime rounds and clips to uint8. Propagation starts from the box or points, without the RECIST script’s mask reseeding. |
-| Frame folder | Frames load in grayscale, in numeric order if all file stems are decimal numbers and by file name otherwise |
+| Frame folder | Frames load in grayscale, in file-name order. The unreleased development version uses numeric order when all file stems are decimal numbers. |
 
 **Outputs**
 
@@ -156,6 +154,8 @@ predictor.add_new_points_or_box(state, 0, 1, box=box)
 masks = {frame_idx: logits > 0 for frame_idx, ids, logits in predictor.propagate_in_video(state)}
 ```
 
+- `MedSAM2RuntimeConfig` sets the encoder batch (`frame_batch_size`), the frame cache
+  (`frame_cache_bytes`) and the arithmetic `precision`.
 - The predictor follows upstream `SAM2VideoPredictorNPZ`: box, point and mask prompts,
   corrections on tracked frames, multiple objects, forward and reverse propagation,
   `clear_all_prompts_in_frame`, `remove_object` and `reset_state`.
