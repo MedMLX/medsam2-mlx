@@ -7,7 +7,7 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 [![PyPI](https://img.shields.io/pypi/v/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Python](https://img.shields.io/pypi/pyversions/medsam2-mlx)](https://pypi.org/project/medsam2-mlx/)
 [![Downloads](https://raw.githubusercontent.com/MedMLX/.github/badges/medsam2-mlx.svg)](https://github.com/MedMLX/.github/blob/badges/README.md)
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/LICENSE)
+[![License](https://img.shields.io/badge/License-Apache_2.0-blue)](https://github.com/MedMLX/medsam2-mlx/blob/v0.8.0/LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple_Silicon-MLX-black?logo=apple)](https://github.com/ml-explore/mlx)
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97_Hugging_Face-weights-yellow)](https://huggingface.co/MedMLX/medsam2-ct-lesion-mlx)
 [![MedMLX](https://img.shields.io/badge/MedMLX-A51C30)](https://github.com/MedMLX/medmlx)
@@ -30,13 +30,14 @@ Mark a lesion or organ with a box, point or mask and track it through a scan.
 
 ## Install
 
+Use Python 3.13 or 3.14 on an Apple Silicon Mac with Metal. In a fresh project folder,
+create a virtual environment with [uv](https://docs.astral.sh/uv/getting-started/installation/).
+
 ```bash
 uv venv --python 3.13
 source .venv/bin/activate
-uv pip install "medsam2-mlx>=0.7.1"
+uv pip install "medsam2-mlx>=0.8.0"
 ```
-
-`frame_cache_bytes`, `frame_batch_size` and `precision` configure the frame cache, the encoder batch and the arithmetic precision in `MedSAM2RuntimeConfig`.
 
 ## Run
 
@@ -44,7 +45,7 @@ uv pip install "medsam2-mlx>=0.7.1"
 from medsam2_mlx import run
 
 result = run(
-    image_path="ct.nii.gz", output_dir="out",
+    image_path="ct.nii.gz", output_dir="out", hu_window=(-160, 240),
     box_xyxy_pixels=[120, 140, 180, 200], frame_index=40, propagation="both",
 )
 print(result["outputs"])
@@ -67,7 +68,7 @@ from medsam2_mlx import load_model
 with load_model() as model:
     for case, box, frame in [("ct1", [120, 140, 180, 200], 40), ("ct2", [90, 110, 150, 170], 55)]:
         model.run(
-            image_path=f"{case}.nii.gz", output_dir=f"out/{case}",
+            image_path=f"{case}.nii.gz", output_dir=f"out/{case}", hu_window=(-160, 240),
             box_xyxy_pixels=box, frame_index=frame, propagation="both",
         )
 ```
@@ -85,7 +86,7 @@ with load_model() as model:
 | `prompt_mask_path` | Binary seed NIfTI with the input's shape and affine, instead of a box or points |
 | `frame_index`, `obj_id` | Zero-based prompt slice (default `0`) and positive object label (default `1`) |
 | `prompts` | Prompts for several objects, replacing the single-object arguments |
-| `hu_window` | Optional `(lower, upper)` clip before min-max scaling to uint8 |
+| `hu_window` | For CT, set `(lower, upper)` in HU to the target tissue window before scaling to uint8. Omitting it scales the full intensity range. |
 | `propagation` | `"none"` (default), `"forward"`, `"reverse"` or `"both"` |
 | `slice_range` | Optional inclusive `[start, end]` that contains every prompt's slice |
 | `frame_cache_bytes` | Optional byte limit for reusable image-encoder features. Least-recently-used batches are evicted together. A zero limit recomputes frames on demand. |
@@ -113,8 +114,8 @@ with load_model() as model:
 | Input | Preprocessing |
 | :--- | :--- |
 | NIfTI volume | Optionally clipped to `hu_window` and min-max scaled to uint8; every frame is then bicubic-resized to 512×512 and ImageNet-normalized |
-| `.npz` | Follows the upstream RECIST script: `imgs` in `[0, 256)` is rounded and clipped to uint8, never min-max scaled, with an optional `spacing` |
-| Frame folder | Follows the upstream demo's video path; frames are read as grayscale, so color frames differ from upstream |
+| `.npz` | Use RECIST-style `imgs` in `[0, 256)` with optional `spacing`. This runtime rounds and clips to uint8. Propagation starts from the box or points, without the RECIST script’s mask reseeding. |
+| Frame folder | Frames load in grayscale, in numeric order when all file stems are decimal numbers and in file-name order otherwise. |
 
 **Outputs**
 
@@ -153,6 +154,8 @@ predictor.add_new_points_or_box(state, 0, 1, box=box)
 masks = {frame_idx: logits > 0 for frame_idx, ids, logits in predictor.propagate_in_video(state)}
 ```
 
+- `MedSAM2RuntimeConfig` sets the encoder batch (`frame_batch_size`), the frame cache
+  (`frame_cache_bytes`) and the arithmetic `precision`.
 - The predictor follows upstream `SAM2VideoPredictorNPZ`: box, point and mask prompts,
   corrections on tracked frames, multiple objects, forward and reverse propagation,
   `clear_all_prompts_in_frame`, `remove_object` and `reset_state`.
@@ -203,11 +206,23 @@ This checks one box on one frame. Test tracking separately.
 
 Follow the [MedMLX MCP setup guide](https://github.com/MedMLX/medmlx/blob/main/docs/mcp.md) to run `medsam2` from an MCP client. Weights download on first use.
 
+For the CLI and MCP server, install the `segment` group in an isolated tool
+environment. Skip the install if you already have `medmlx[all,mcp]`.
+
 ```sh
-uv tool install --python 3.13 "medmlx[all,mcp]"
+uv tool install --python 3.13 "medmlx[segment,mcp]>=0.18.0"
+medmlx doctor medsam2
 medmlx describe medsam2
+```
+
+Adjust the zero-based frame and box to your scan. Inspect `outputs/cli-medsam/mask.nii.gz` on the prompted slice and adjacent slices.
+
+```sh
+medmlx run medsam2 image_path=ct.nii.gz frame_index=40 \
+  'hu_window:=[-160,240]' 'box_xyxy_pixels:=[120,140,180,200]' propagation=both \
+  output_dir=outputs/cli-medsam
 ```
 
 ## License
 
-[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.7.1/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
+[Apache-2.0](https://github.com/MedMLX/medsam2-mlx/blob/v0.8.0/LICENSE). See [third-party notices](https://github.com/MedMLX/medsam2-mlx/blob/v0.8.0/THIRD_PARTY_NOTICES.md). Model weights retain their publisher terms; see the [model card](https://huggingface.co/MedMLX/medsam2-mlx).
