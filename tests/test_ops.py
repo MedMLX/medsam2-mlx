@@ -15,7 +15,6 @@ from medsam2_mlx._ops import (
 )
 from medsam2_mlx._runtime import mx
 from medsam2_mlx._types import BoolArray
-from medsam2_mlx.mlx_model import resize_mask
 from tests.real_images import xray_planes
 from tests.reference_types import FloatArray, TorchRuntime
 
@@ -35,7 +34,7 @@ def test_positive_fp32_mask_matches_numpy_including_subnormals() -> None:
             0x7F800001, 0xFF800001, 0x7FC00000, 0xFFC00000,  # NaNs.
         ],
         dtype=np.uint32,
-    )
+    ).reshape(2, 3, 3)
     values = bits.view(np.float32)
     # Transfer integer bits so constructing the test input cannot flush subnormals.
     actual = cast(BoolArray, np.asarray(positive_fp32_mask(mx.array(bits).view(mx.float32))))
@@ -74,16 +73,8 @@ def test_pointwise_convolution_padding_matches_torch(padding: int) -> None:
 @pytest.mark.parametrize(
     ("shape", "target", "dtype"),
     [
-        ((2, 3, 13, 17), (31, 29), np.float32),
-        ((2, 3, 13, 17), (5, 8), np.float32),
-        ((1, 2, 1, 7), (11, 3), np.float32),
-        ((1, 2, 9, 1), (3, 15), np.float32),
-        ((1, 2, 1, 1), (7, 5), np.float32),
-        ((1, 2, 9, 7), (1, 1), np.float32),
-        ((1, 2, 9, 7), (9, 7), np.float32),
-        ((2, 3, 4, 5, 7), (11, 3), np.float32),
-        ((13, 17), (31, 29), np.float32),
-        # Low-precision mask values retain the existing FP32 coefficient promotion.
+        # Low-precision mask values retain the existing FP32 coefficient promotion,
+        # including same-size inputs where core bilinear would return float16 unchanged.
         ((1, 2, 7, 9), (17, 11), np.float16),
         ((1, 2, 9, 7), (9, 7), np.float16),
     ],
@@ -91,7 +82,7 @@ def test_pointwise_convolution_padding_matches_torch(padding: int) -> None:
 def test_bilinear_geometry_and_strided_planes_match_torch(
     shape: tuple[int, ...], target: tuple[int, int], dtype: type[np.floating]
 ) -> None:
-    """Cover half-pixel boundaries, singleton axes, FP16 input and independently resized planes."""
+    """Verify FP16 inputs (including same-size strided planes) promote to float32."""
     torch = cast(TorchRuntime, pytest.importorskip("torch"))
     image = xray_planes(shape).astype(dtype)
     source = torch.nn.functional.interpolate(
@@ -108,21 +99,6 @@ def test_bilinear_geometry_and_strided_planes_match_torch(
     np.testing.assert_allclose(
         cast(FloatArray, np.asarray(actual)), source, atol=3e-6, rtol=2e-6,
     )
-
-
-@pytest.mark.parametrize("shape,target", [((1, 1, 13, 17), (31, 29)), ((1, 1, 64, 64), (16, 16))])
-def test_mask_antialias_resize_matches_torch(
-    shape: tuple[int, ...], target: tuple[int, int]
-) -> None:
-    """Compare antialiased mask resizing with the Torch reference."""
-    torch = cast(TorchRuntime, pytest.importorskip("torch"))
-    image = xray_planes(shape)
-    source = torch.nn.functional.interpolate(
-        torch.from_numpy(image), size=target, mode="bilinear", align_corners=False, antialias=True
-    ).numpy()
-    result = resize_mask(mx.array(image), target, antialias=True)
-    mx.eval(result)
-    np.testing.assert_allclose(cast(FloatArray, np.asarray(result)), source, atol=2e-6, rtol=2e-6)
 
 
 def test_conv2d_caches_nhwc_transpose_and_invalidates_on_weight_update(

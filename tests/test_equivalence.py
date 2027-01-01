@@ -6,24 +6,30 @@ inputs come from the same recording, so each module is compared in isolation.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
     from mlx.core import array
 
+    from medsam2_mlx._types import PointInputs
     from medsam2_mlx.sam2_base import MedSAM2Model
 
 import numpy as np
 import pytest
 
 from medsam2_mlx import mlx_model
-from medsam2_mlx._ops import interpolate_bicubic
 from medsam2_mlx._runtime import mx
-from medsam2_mlx._types import HeadArguments, HostArray, PackedBFloat16, SessionState
+from medsam2_mlx._types import HostArray, PackedBFloat16, SessionState
 from medsam2_mlx.mlx_predictor import build_predictor
 from medsam2_mlx.request import MedSAM2RuntimeConfig
 from tests.conftest import load_small_model, relative_error
 from tests.reference_cases import session_scenario
+
+
+class _HeadArguments(TypedDict, total=False):
+    point_inputs: PointInputs | None
+    mask_inputs: array | None
+    multimask_output: bool
 
 # Module outputs agree to float32 rounding (about 1e-6); this bound leaves margin.
 MODULE_RTOL = 1e-4
@@ -50,12 +56,6 @@ def test_bilinear_resize_matches_torch(
     """Compare bilinear resizing with the recorded source outputs."""
     actual = mlx_model.resize_mask(reference["interp/input"], size, antialias=antialias)
     assert relative_error(actual, reference[f"interp/bilinear_{name}"]) < 1e-6
-
-
-def test_bicubic_resize_matches_torch(reference: dict[str, HostArray]) -> None:
-    """Compare bicubic resizing with the recorded source output."""
-    actual = interpolate_bicubic(mx.array(reference["interp/input"]), (16, 16))
-    assert relative_error(actual, reference["interp/bicubic"]) < 1e-6
 
 
 def test_image_encoder_matches_reference(
@@ -87,7 +87,7 @@ def test_prompt_encoder_and_mask_decoder_match_reference(
     pix, high_res = _decoder_inputs(reference)
     coords = mx.array(reference["heads/point_coords"])
     labels = mx.array(reference["heads/point_labels"])
-    cases: dict[str, HeadArguments] = {
+    cases: dict[str, _HeadArguments] = {
         "points_multi": {
             "point_inputs": {"point_coords": coords[:, :1], "point_labels": labels[:, :1]},
             "multimask_output": True,

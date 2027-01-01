@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NotRequired, Protocol, TypedDict
 
 import numpy as np
@@ -149,7 +148,6 @@ class SessionState(TypedDict):
 
 type NumericArray = npt.NDArray[np.number]
 type BoolArray = npt.NDArray[np.bool_]
-type BoxCoordinates = tuple[float, float, float, float]
 type Propagation = Literal["none", "forward", "reverse", "both"]
 
 
@@ -200,26 +198,6 @@ class RunnerPredictor[StateT](Protocol):
         ...
 
 
-class RunnerArguments(TypedDict, total=False):
-    image_path: str | Path
-    weights_path: str | Path
-    output_dir: str | Path
-    box_xyxy_pixels: Sequence[float] | None
-    points_xy_pixels: Sequence[Sequence[float]] | None
-    point_labels: Sequence[int] | None
-    prompt_mask_path: str | Path | None
-    frame_index: int
-    obj_id: int
-    prompts: Sequence[Mapping[str, object]] | None
-    hu_window: Sequence[float] | None
-    propagation: Propagation
-    slice_range: Sequence[int] | None
-    stop_after_empty: int | None
-    apply_postprocessing: bool
-    precision: Precision
-    overwrite: bool
-
-
 class RunnerDetails(TypedDict):
     """JSON-serializable metadata of a runner call.
 
@@ -260,24 +238,3 @@ class VideoResolutionOutput(MemoryEntry):
     pred_masks_video_res: Tensor
     obj_ptr: array
     object_score_logits: array
-
-
-class HeadArguments(TypedDict, total=False):
-    point_inputs: PointInputs | None
-    mask_inputs: array | None
-    multimask_output: bool
-
-
-class PromptedRunArguments(TypedDict):
-    image_path: str | Path
-    propagation: Propagation
-    frame_index: NotRequired[int]
-    obj_id: NotRequired[int]
-    box_xyxy_pixels: NotRequired[Sequence[float] | None]
-    points_xy_pixels: NotRequired[Sequence[Sequence[float]] | None]
-    point_labels: NotRequired[Sequence[int] | None]
-    prompt_mask_path: NotRequired[str | Path | None]
-    prompts: NotRequired[Sequence[Mapping[str, object]] | None]
-    hu_window: NotRequired[Sequence[float] | None]
-    slice_range: NotRequired[Sequence[int] | None]
-    stop_after_empty: NotRequired[int | None]

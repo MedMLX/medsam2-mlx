@@ -155,3 +155,15 @@ def test_streamed_directions_respect_slice_and_frame_limits() -> None:
     expected[3:7, 0, :2] = 7
     np.testing.assert_array_equal(labels, expected)
     assert predictor.produced == [(False, 4), (False, 5), (False, 6), (True, 4), (True, 3)]
+
+
+@pytest.mark.parametrize(("stop", "produced"), [(None, 8), (2, 6), (3, 8)])
+def test_stop_after_empty_resets_counter_after_foreground(
+    stop: int | None, produced: int
+) -> None:
+    """Foreground resets consecutive-empty tracking and stops without computing later frames."""
+    predictor = RecordedPredictor([True, True, False, True, False, False, True, True])
+    predictor.ids = [1]
+    results = make_session(predictor).propagate(stop_after_empty=stop)
+    assert len(predictor.produced) == produced
+    assert [result.frame_idx for result in results] == list(range(produced))
